@@ -5,3 +5,8 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+mc-core = { path = "../mc-core" }
+toml.workspace = true
+thiserror.workspace = true

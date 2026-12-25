@@ -14,6 +14,7 @@ mc-app = { path = "../mc-app" }
 serde.workspace = true
 futures-util.workspace = true
 thiserror.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

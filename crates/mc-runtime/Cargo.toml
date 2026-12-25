@@ -5,3 +5,18 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+mc-core = { path = "../mc-core" }
+mc-engines = { path = "../mc-engines" }
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+nix.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true
