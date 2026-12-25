@@ -137,7 +137,7 @@ impl Service {
     }
 }
 
-fn load_lock(path: &Path, name: &str) -> Result<ModelLock, AppError> {
+pub(crate) fn load_lock(path: &Path, name: &str) -> Result<ModelLock, AppError> {
     let text = std::fs::read_to_string(path).map_err(|error| {
         AppError::Internal(format!(
             "failed to read model lock {}: {error}",

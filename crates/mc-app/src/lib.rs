@@ -2,11 +2,13 @@ mod catalog;
 mod engines;
 mod models;
 mod pull;
+mod runtime;
 mod sources;
 
 use std::path::{Path, PathBuf};
 
 use mc_core::config::ValidationIssue;
+use mc_runtime::Runtime;
 use mc_sources::models::{ModelSourceClient, SourceEndpoints};
 use mc_store::Store;
 
@@ -25,6 +27,8 @@ pub use crate::pull::DefinitionMode;
 pub use crate::pull::PullPlanEngine;
 pub use crate::pull::PullPlanFile;
 pub use crate::pull::PullPlanResponse;
+pub use crate::runtime::ModelLoadResponse;
+pub use crate::runtime::ProcessSummary;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AppError {
@@ -36,6 +40,8 @@ pub enum AppError {
     Conflict(String),
     #[error("{0}")]
     Upstream(String),
+    #[error("{0}")]
+    Unavailable(String),
     #[error("{0}")]
     Internal(String),
 }
@@ -53,6 +59,7 @@ pub struct Service {
     local_registry: Option<PathBuf>,
     client: ModelSourceClient,
     endpoints: SourceEndpoints,
+    runtime: Runtime,
 }
 
 impl Service {
@@ -89,11 +96,13 @@ impl Service {
         };
         let client = ModelSourceClient::new(endpoints.clone())
             .map_err(|error| AppError::Internal(error.to_string()))?;
+        let runtime = Runtime::new().map_err(|error| AppError::Internal(error.to_string()))?;
         Ok(Self {
             store,
             local_registry,
             client,
             endpoints,
+            runtime,
         })
     }
 
