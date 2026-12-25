@@ -254,7 +254,7 @@ fn write_engine_stub(dir: &Path) -> PathBuf {
     path
 }
 
-fn setup_runtime_registry(temp: &TempDir) -> PathBuf {
+fn setup_runtime_registry_with(temp: &TempDir, extra_lifecycle: &str) -> PathBuf {
     let base = temp.path();
     let stub = write_engine_stub(base);
     let registry = base.join("registry");
@@ -264,7 +264,7 @@ fn setup_runtime_registry(temp: &TempDir) -> PathBuf {
         b"schema = 1\nname = \"fixtures\"\ndescription = \"Runtime test registry\"\n",
     );
     let engine_toml = format!(
-        "schema = 1\nname = \"llama.cpp\"\ndescription = \"Stub llama.cpp engine\"\ntasks = [\"chat\"]\nprotocol = \"openai-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n",
+        "schema = 1\nname = \"llama.cpp\"\ndescription = \"Stub llama.cpp engine\"\ntasks = [\"chat\"]\nprotocol = \"openai-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n{extra_lifecycle}",
         stub.to_string_lossy()
     );
     write_file(
@@ -286,6 +286,10 @@ fn setup_runtime_registry(temp: &TempDir) -> PathBuf {
         model_toml.as_bytes(),
     );
     registry
+}
+
+fn setup_runtime_registry(temp: &TempDir) -> PathBuf {
+    setup_runtime_registry_with(temp, "")
 }
 
 fn preseed_runtime_engine(home: &Path) {
@@ -367,6 +371,25 @@ fn open_runtime_app(temp: TempDir) -> TestApp {
 }
 
 impl TestApp {
+    async fn raw_send(
+        &self,
+        method: Method,
+        uri: &str,
+        content_type: Option<&str>,
+        body: Body,
+    ) -> axum::response::Response {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(value) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, value);
+        }
+        let request = builder.body(body).expect("build request");
+        self.router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("run router")
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -442,6 +465,7 @@ async fn runtime_load_ps_chat_and_unload_roundtrip() {
     let load = response.json();
     assert_eq!(load.as_object().expect("load object").len(), 3);
     assert_eq!(load["model"], "stub-model");
+    assert!(load.get("driver").is_none());
     let pid = load["pid"].as_u64().expect("load pid");
     let port = load["port"].as_u64().expect("load port");
     assert!(port > 0);
@@ -456,8 +480,10 @@ async fn runtime_load_ps_chat_and_unload_roundtrip() {
 
     let response = app.get("/api/v1/ps").await;
     assert_eq!(response.status, StatusCode::OK);
+    let ps = response.json();
+    assert!(ps["models"][0].get("driver").is_none());
     assert_eq!(
-        response.json(),
+        ps,
         json!({"models": [{
             "name": "stub-model",
             "pid": pid,
@@ -532,6 +558,47 @@ async fn runtime_load_ps_chat_and_unload_roundtrip() {
     let response = app.get("/api/v1/ps").await;
     assert_eq!(response.json(), json!({"models": []}));
     assert!(!Path::new(&format!("/proc/{reload_pid}")).exists());
+}
+
+#[tokio::test]
+async fn chat_rejects_concurrent_request_when_max_in_flight_reached() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let registry = setup_runtime_registry_with(&temp, "max_in_flight = 1\n");
+    let home = temp.path().join("home");
+    preseed_runtime_engine(&home);
+    let app = open_app(temp, Some(registry));
+    let response = app
+        .post_json("/api/v1/models/pull", json!({"name": "stub-model"}))
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let body = json!({
+        "model": "stub-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": false,
+    });
+    let payload = serde_json::to_vec(&body).expect("encode chat body");
+    let first = app
+        .raw_send(
+            Method::POST,
+            "/v1/chat/completions",
+            Some("application/json"),
+            Body::from(payload),
+        )
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let busy = app.post_json("/v1/chat/completions", body.clone()).await;
+    let message = busy.assert_error(StatusCode::TOO_MANY_REQUESTS);
+    assert!(message.contains("busy"));
+    drop(first);
+    let response = app.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let reply = response.json();
+    assert_eq!(reply["choices"][0]["message"]["content"], "hi");
+    let response = app
+        .post("/api/v1/models/stub-model/unload", Body::empty())
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
 }
 
 #[tokio::test]

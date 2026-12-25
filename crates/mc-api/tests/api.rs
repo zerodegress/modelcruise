@@ -17,7 +17,7 @@ const WRAPPED_ENGINE_TOML: &str = "schema = 1\nname = \"wrapped\"\ndescription =
 const LLAMA_PACKAGE_TOML: &str = "schema = 1\nkind = \"engine\"\nname = \"llama-cpp-cpu\"\nversion = \"0.1.0\"\nvariant = \"cpu\"\nentrypoint = \"bin/llama-server\"\nprovides = [{ engine = \"llama.cpp\", version = \"b5140\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/llama-cpp-cpu-0.1.0.tar.gz\"\n";
 const BAD_PACKAGE_TOML: &str = "schema = 1\nkind = \"engine\"\nname = \"bad-pkg\"\nversion = \"0.1.0\"\nvariant = \"cpu\"\nentrypoint = \"bin/llama-server\"\nprovides = [{ engine = \"bad.engine\", version = \"0.1.0\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/bad.tar.gz\"\n";
 const WRAPPED_PACKAGE_TOML: &str = "schema = 1\nkind = \"engine\"\nname = \"wrapped-pkg\"\nversion = \"0.1.0\"\nvariant = \"cpu\"\nentrypoint = \"bin/llama-server\"\nprovides = [{ engine = \"wrapped\", version = \"b100\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/wrapped.tar.gz\"\n";
-const DRIVER_PACKAGE_TOML: &str = "schema = 1\nkind = \"driver\"\nname = \"http-driver\"\nversion = \"0.2.0\"\nentrypoint = \"bin/driver\"\nprotocol = \"openai-http\"\nwraps = [{ engine = \"wrapped\", version = \">=b0\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/driver.bin\"\n";
+const DRIVER_PACKAGE_TOML: &str = "schema = 1\nkind = \"driver\"\nname = \"http-driver\"\nversion = \"0.2.0\"\nentrypoint = \"bin/driver\"\nprotocol = \"openai-http\"\nwraps = [{ engine = \"wrapped\", version = \">=b0\" }]\nargs = [\"--port\", \"{port}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 5\nshutdown_grace_secs = 2\n\n[template]\nfile = \"driver.toml.j2\"\ntarget = \"driver.toml\"\n\n[source]\nkind = \"local\"\npath = \"artifacts/http-driver-0.2.0.tar.gz\"\n";
 
 fn write_file(path: &Path, content: &[u8]) {
     if let Some(parent) = path.parent() {
@@ -122,6 +122,10 @@ fn setup_registry(temp: &TempDir) -> Fixture {
         &registry.join("packages/driver/http-driver/0.2.0.toml"),
         DRIVER_PACKAGE_TOML.as_bytes(),
     );
+    write_file(
+        &registry.join("packages/driver/http-driver/driver.toml.j2"),
+        b"port = {{ port }}\n",
+    );
     let engine_script: &[u8] = b"#!/bin/sh\necho api-engine\n";
     let readme: &[u8] = b"api";
     build_tar_gz(
@@ -132,6 +136,15 @@ fn setup_registry(temp: &TempDir) -> Fixture {
         ],
     );
     write_file(&registry.join("artifacts/bad.tar.gz"), b"not an archive");
+    build_tar_gz(
+        &registry.join("artifacts/wrapped.tar.gz"),
+        &[("bin/llama-server", engine_script, 0o755)],
+    );
+    let driver_script: &[u8] = b"#!/bin/sh\necho api-driver\n";
+    build_tar_gz(
+        &registry.join("artifacts/http-driver-0.2.0.tar.gz"),
+        &[("bin/driver", driver_script, 0o755)],
+    );
 
     let weights_bytes = b"api-model-weights-payload".to_vec();
     let weights_size = weights_bytes.len() as u64;
@@ -457,17 +470,24 @@ async fn engine_routes_install_list_detail_and_errors() {
     assert_eq!(install["already_installed"], Value::Bool(false));
     let package = install["package"].clone();
     let package_object = package.as_object().unwrap();
-    assert_eq!(package_object.len(), 6);
+    assert_eq!(package_object.len(), 12);
     for key in [
+        "kind",
         "name",
         "version",
         "variant",
         "provides",
+        "protocol",
+        "wraps",
         "entrypoint",
+        "args",
+        "lifecycle",
+        "template_target",
         "digest",
     ] {
         assert!(package_object.contains_key(key), "missing field {key}");
     }
+    assert_eq!(package["kind"], "engine");
     assert_eq!(package["name"], "llama-cpp-cpu");
     assert_eq!(package["version"], "0.1.0");
     assert_eq!(package["variant"], "cpu");
@@ -476,6 +496,18 @@ async fn engine_routes_install_list_detail_and_errors() {
         json!([{"engine": "llama.cpp", "version": "b5140"}])
     );
     assert_eq!(package["entrypoint"], "bin/llama-server");
+    assert_eq!(package["protocol"], Value::Null);
+    assert_eq!(package["wraps"], json!([]));
+    assert_eq!(package["args"], json!([]));
+    assert_eq!(
+        package["lifecycle"],
+        json!({
+            "ready_path": null,
+            "ready_timeout_secs": null,
+            "shutdown_grace_secs": null,
+        })
+    );
+    assert_eq!(package["template_target"], Value::Null);
     let digest = package["digest"].as_str().unwrap().to_string();
     assert!(digest.starts_with("sha256:"));
     assert_eq!(digest.len(), 71);
@@ -535,16 +567,255 @@ async fn engine_routes_install_list_detail_and_errors() {
     app.post("/api/v1/engines/llama.cpp/install", Body::from("{"))
         .await
         .assert_error(StatusCode::BAD_REQUEST);
-    let driver = app
+    let response = app
         .post("/api/v1/engines/wrapped/install", Body::empty())
         .await;
-    let message = driver.assert_error(StatusCode::CONFLICT);
-    assert!(message.contains("driver"));
+    assert_eq!(response.status, StatusCode::OK);
+    let wrapped = response.json();
+    assert_eq!(wrapped["engine"], "wrapped");
+    assert_eq!(wrapped["engine_version"], "b100");
+    assert_eq!(wrapped["already_installed"], Value::Bool(false));
+    assert_eq!(wrapped["package"]["name"], "wrapped-pkg");
+    assert_eq!(wrapped["package"]["kind"], "engine");
     app.post("/api/v1/engines/bad.engine/install", Body::empty())
         .await
         .assert_error(StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+#[tokio::test]
+async fn driver_routes_list_detail_install_and_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = setup_registry(&temp);
+    let app = open_app(temp, Some(fixture.registry));
+
+    let response = app.get("/api/v1/drivers").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!({"drivers": []}));
+    let response = app.get("/api/v1/drivers/http-driver").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        response.json(),
+        json!({"driver": "http-driver", "installed": []})
+    );
+    app.get("/api/v1/drivers/unknown-driver")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+    app.get("/api/v1/drivers/Bad")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+
+    let response = app
+        .post("/api/v1/drivers/http-driver/install", Body::empty())
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let install = response.json();
+    assert_eq!(install["driver"], "http-driver");
+    assert_eq!(install["already_installed"], Value::Bool(false));
+    let package = install["package"].clone();
+    let package_object = package.as_object().expect("package object");
+    assert_eq!(package_object.len(), 12);
+    for key in [
+        "kind",
+        "name",
+        "version",
+        "variant",
+        "provides",
+        "protocol",
+        "wraps",
+        "entrypoint",
+        "args",
+        "lifecycle",
+        "template_target",
+        "digest",
+    ] {
+        assert!(package_object.contains_key(key), "missing field {key}");
+    }
+    assert_eq!(package["kind"], "driver");
+    assert_eq!(package["name"], "http-driver");
+    assert_eq!(package["version"], "0.2.0");
+    assert!(package["variant"].is_null());
+    assert_eq!(package["provides"], json!([]));
+    assert_eq!(package["protocol"], "openai-http");
+    assert_eq!(
+        package["wraps"],
+        json!([{"engine": "wrapped", "version": ">=b0"}])
+    );
+    assert_eq!(package["entrypoint"], "bin/driver");
+    assert_eq!(package["args"], json!(["--port", "{port}"]));
+    assert_eq!(
+        package["lifecycle"],
+        json!({
+            "ready_path": "/health",
+            "ready_timeout_secs": 5,
+            "shutdown_grace_secs": 2,
+        })
+    );
+    assert_eq!(package["template_target"], "driver.toml");
+    let digest = package["digest"].as_str().unwrap().to_string();
+    assert!(digest.starts_with("sha256:"));
+    assert_eq!(digest.len(), 71);
+    assert!(
+        app.home
+            .join("packages/driver/http-driver/0.2.0/files/bin/driver")
+            .is_file()
+    );
+    let template = app.home.join("packages/driver/http-driver/0.2.0/template");
+    assert_eq!(
+        fs::read(&template).unwrap().as_slice(),
+        b"port = {{ port }}\n".as_slice()
+    );
+
+    let response = app
+        .post_json(
+            "/api/v1/drivers/http-driver/install",
+            json!({"version": ">=0.1.0"}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let second = response.json();
+    assert_eq!(second["already_installed"], Value::Bool(true));
+    assert_eq!(second["package"], package);
+
+    let response = app.get("/api/v1/drivers").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!({"drivers": [package]}));
+    let response = app.get("/api/v1/drivers/http-driver").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        response.json(),
+        json!({"driver": "http-driver", "installed": [package]})
+    );
+    let response = app.get("/api/v1/engines").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!({"engines": []}));
+
+    app.post("/api/v1/drivers/unknown-driver/install", Body::empty())
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+    app.post("/api/v1/drivers/Bad/install", Body::empty())
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+    app.post("/api/v1/drivers/..%2Fescape/install", Body::empty())
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+    let invalid = app
+        .post_json(
+            "/api/v1/drivers/http-driver/install",
+            json!({"version": "not-a-requirement"}),
+        )
+        .await;
+    let message = invalid.assert_error(StatusCode::CONFLICT);
+    assert!(message.contains("invalid version requirement"));
+    let empty = app
+        .post_json(
+            "/api/v1/drivers/http-driver/install",
+            json!({"version": ""}),
+        )
+        .await;
+    let message = empty.assert_error(StatusCode::CONFLICT);
+    assert!(message.contains("invalid version requirement"));
+    app.post_json(
+        "/api/v1/drivers/http-driver/install",
+        json!({"version": ">=9.0.0"}),
+    )
+    .await
+    .assert_error(StatusCode::CONFLICT);
+    app.post_json("/api/v1/drivers/http-driver/install", json!({"extra": 1}))
+        .await
+        .assert_error(StatusCode::BAD_REQUEST);
+    app.post("/api/v1/drivers/http-driver/install", Body::from("{"))
+        .await
+        .assert_error(StatusCode::BAD_REQUEST);
+    app.post_json("/api/v1/drivers/http-driver/install", json!({"version": 1}))
+        .await
+        .assert_error(StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn package_routes_list_remove_and_conflicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = setup_registry(&temp);
+    let app = open_app(temp, Some(fixture.registry));
+
+    let response = app.get("/api/v1/packages").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!({"packages": []}));
+
+    let install = app
+        .post("/api/v1/engines/llama.cpp/install", Body::empty())
+        .await;
+    assert_eq!(install.status, StatusCode::OK);
+    let engine_package = install.json()["package"].clone();
+    let install = app
+        .post("/api/v1/drivers/http-driver/install", Body::empty())
+        .await;
+    assert_eq!(install.status, StatusCode::OK);
+    let driver_package = install.json()["package"].clone();
+
+    let response = app.get("/api/v1/packages").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        response.json(),
+        json!({"packages": [driver_package, engine_package]})
+    );
+
+    app.delete("/api/v1/packages/other/x/0.1.0")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+    app.delete("/api/v1/packages/engine/Bad/0.1.0")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+    app.delete("/api/v1/packages/engine/llama-cpp-cpu/nope")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+    app.delete("/api/v1/packages/..%2Fescape/llama-cpp-cpu/0.1.0")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+
+    let response = app
+        .post_json(
+            "/api/v1/models/pull",
+            json!({"name": "api-model", "definition": "catalog"}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let referenced = app
+        .delete("/api/v1/packages/engine/llama-cpp-cpu/0.1.0")
+        .await;
+    let message = referenced.assert_error(StatusCode::CONFLICT);
+    assert!(message.contains("required by model"));
+    assert!(message.contains("api-model"));
+
+    let response = app
+        .delete("/api/v1/packages/driver/http-driver/0.2.0")
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        response.json(),
+        json!({"removed": "driver/http-driver/0.2.0"})
+    );
+    let response = app.get("/api/v1/packages").await;
+    assert_eq!(response.json(), json!({"packages": [engine_package]}));
+    app.delete("/api/v1/packages/driver/http-driver/0.2.0")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+
+    let response = app.delete("/api/v1/models/api-model").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let response = app
+        .delete("/api/v1/packages/engine/llama-cpp-cpu/0.1.0")
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        response.json(),
+        json!({"removed": "engine/llama-cpp-cpu/0.1.0"})
+    );
+    let response = app.get("/api/v1/packages").await;
+    assert_eq!(response.json(), json!({"packages": []}));
+    app.delete("/api/v1/packages/engine/llama-cpp-cpu/0.1.0")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+}
 #[tokio::test]
 async fn model_routes_create_show_list_and_delete() {
     let temp = tempfile::tempdir().unwrap();

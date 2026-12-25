@@ -32,6 +32,14 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/api/v1/engines", get(list_engines))
         .route("/api/v1/engines/{name}", get(engine_detail))
         .route("/api/v1/engines/{name}/install", post(install_engine))
+        .route("/api/v1/drivers", get(list_drivers))
+        .route("/api/v1/drivers/{name}", get(driver_detail))
+        .route("/api/v1/drivers/{name}/install", post(install_driver))
+        .route("/api/v1/packages", get(list_packages))
+        .route(
+            "/api/v1/packages/{kind}/{name}/{version}",
+            delete(remove_package),
+        )
         .route("/api/v1/models", get(list_models).post(create_model))
         .route("/api/v1/models/pull", post(pull_model))
         .route("/api/v1/models/{name}/load", post(load_model))
@@ -109,6 +117,7 @@ impl IntoResponse for ApiError {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            AppError::Busy(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -192,6 +201,16 @@ struct RemovedResponse {
 #[derive(Debug, Serialize)]
 struct EnginesResponse {
     engines: Vec<InstalledPackage>,
+}
+
+#[derive(Debug, Serialize)]
+struct DriversResponse {
+    drivers: Vec<InstalledPackage>,
+}
+
+#[derive(Debug, Serialize)]
+struct PackagesResponse {
+    packages: Vec<InstalledPackage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -302,6 +321,58 @@ async fn install_engine(
     json_response(StatusCode::OK, &response)
 }
 
+async fn list_drivers(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let drivers = state.service.list_installed_drivers()?;
+    json_response(StatusCode::OK, &DriversResponse { drivers })
+}
+
+async fn driver_detail(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let name = identifier_param(path, "driver")?;
+    let detail = state.service.driver_detail(&name).await?;
+    json_response(StatusCode::OK, &detail)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallDriverBody {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+async fn install_driver(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let name = identifier_param(path, "driver")?;
+    let parsed: InstallDriverBody = parse_optional_json_body(&body)?;
+    let response = state.service.install_driver(&name, parsed.version).await?;
+    json_response(StatusCode::OK, &response)
+}
+
+async fn list_packages(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let packages = state.service.list_packages()?;
+    json_response(StatusCode::OK, &PackagesResponse { packages })
+}
+
+async fn remove_package(
+    State(state): State<AppState>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path((kind, name, version)) =
+        path.map_err(|_| ApiError(AppError::NotFound("invalid path parameter".to_string())))?;
+    state.service.remove_package(&kind, &name, &version).await?;
+    json_response(
+        StatusCode::OK,
+        &RemovedResponse {
+            removed: format!("{kind}/{name}/{version}"),
+        },
+    )
+}
+
 async fn list_models(State(state): State<AppState>) -> Result<Response, ApiError> {
     let models = state.service.list_models()?;
     json_response(StatusCode::OK, &ModelsResponse { models })
@@ -379,7 +450,8 @@ async fn chat_completions(
             ))
         })?
         .to_string();
-    let upstream = state.service.chat(&model, parsed).await?;
+    let chat = state.service.chat(&model, parsed).await?;
+    let (upstream, permit) = chat.into_parts();
     let status = StatusCode::from_u16(upstream.status().as_u16())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let content_type = upstream
@@ -389,9 +461,10 @@ async fn chat_completions(
         .filter(|value| !value.trim().is_empty())
         .and_then(|value| HeaderValue::from_str(value).ok())
         .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-    let stream = upstream
-        .bytes_stream()
-        .map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())));
+    let stream = upstream.bytes_stream().map(move |chunk| {
+        let _hold = &permit;
+        chunk.map_err(|error| std::io::Error::other(error.to_string()))
+    });
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
