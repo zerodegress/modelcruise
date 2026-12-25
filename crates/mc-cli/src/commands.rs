@@ -236,15 +236,7 @@ async fn engine_list_inner(json_output: bool) -> Result<(), String> {
         return Ok(());
     }
     for package in engines {
-        let name = required_str(package, "name")?;
-        let version = required_str(package, "version")?;
-        let variant = nullable_str(package, "variant").unwrap_or("-");
-        let provides = format_provides(package)?;
-        let entrypoint = nullable_str(package, "entrypoint").unwrap_or("-");
-        let digest = required_str(package, "digest")?;
-        println!(
-            "package {name} {version} variant={variant} provides={provides} entrypoint={entrypoint} digest={digest}"
-        );
+        println!("{}", format_engine_package("package", package)?);
     }
     Ok(())
 }
@@ -261,6 +253,256 @@ fn format_provides(package: &Value) -> Result<String, String> {
         parts.push(format!("{engine}@{version}"));
     }
     Ok(parts.join(","))
+}
+
+fn format_wraps(package: &Value) -> Result<String, String> {
+    let wraps = package
+        .get("wraps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `wraps`".to_string())?;
+    let mut parts = Vec::with_capacity(wraps.len());
+    for wrap in wraps {
+        let engine = required_str(wrap, "engine")?;
+        let version = required_str(wrap, "version")?;
+        parts.push(format!("{engine}@{version}"));
+    }
+    Ok(parts.join(","))
+}
+
+fn format_tasks(engine: &Value) -> Result<String, String> {
+    let tasks = engine
+        .get("tasks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `tasks`".to_string())?;
+    let mut parts = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let value = task
+            .as_str()
+            .ok_or_else(|| "invalid server response: missing task name".to_string())?;
+        parts.push(value);
+    }
+    Ok(parts.join(","))
+}
+
+fn format_engine_package(prefix: &str, package: &Value) -> Result<String, String> {
+    let name = required_str(package, "name")?;
+    let version = required_str(package, "version")?;
+    let variant = nullable_str(package, "variant").unwrap_or("-");
+    let provides = format_provides(package)?;
+    let entrypoint = nullable_str(package, "entrypoint").unwrap_or("-");
+    let digest = required_str(package, "digest")?;
+    Ok(format!(
+        "{prefix} {name} {version} variant={variant} provides={provides} entrypoint={entrypoint} digest={digest}"
+    ))
+}
+
+fn format_driver_package(prefix: &str, package: &Value) -> Result<String, String> {
+    let name = required_str(package, "name")?;
+    let version = required_str(package, "version")?;
+    let protocol = nullable_str(package, "protocol").unwrap_or("-");
+    let wraps = format_wraps(package)?;
+    let entrypoint = nullable_str(package, "entrypoint").unwrap_or("-");
+    let digest = required_str(package, "digest")?;
+    Ok(format!(
+        "{prefix} {name} {version} protocol={protocol} wraps={wraps} entrypoint={entrypoint} digest={digest}"
+    ))
+}
+
+pub(crate) async fn engine_show(name: &str, json_output: bool) -> ExitCode {
+    finish(engine_show_inner(name, json_output).await)
+}
+
+async fn engine_show_inner(name: &str, json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "engines", name])?;
+    let response = client.get_json(&url).await?;
+    if json_output {
+        return print_json(&response);
+    }
+    let engine = response
+        .get("engine")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| "invalid server response: missing `engine`".to_string())?;
+    let engine_name = required_str(engine, "name")?;
+    let protocol = required_str(engine, "protocol")?;
+    let version_scheme = required_str(engine, "version_scheme")?;
+    let tasks = format_tasks(engine)?;
+    println!("engine {engine_name}");
+    println!("protocol={protocol} version_scheme={version_scheme} tasks={tasks}");
+    if let Some(driver) = engine.get("driver").filter(|value| !value.is_null()) {
+        let driver_name = required_str(driver, "name")?;
+        let driver_version = nullable_str(driver, "version").unwrap_or("-");
+        println!("driver={driver_name} version={driver_version}");
+    }
+    let installed = response
+        .get("installed")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `installed`".to_string())?;
+    if installed.is_empty() {
+        println!("no engine packages installed");
+    } else {
+        for package in installed {
+            println!("{}", format_engine_package("package", package)?);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn driver_install(
+    name: &str,
+    version: Option<&str>,
+    json_output: bool,
+) -> ExitCode {
+    finish(driver_install_inner(name, version, json_output).await)
+}
+
+async fn driver_install_inner(
+    name: &str,
+    version: Option<&str>,
+    json_output: bool,
+) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "drivers", name, "install"])?;
+    let response = match version {
+        Some(version) => {
+            let body = serde_json::json!({ "version": version });
+            client.post_json(&url, &body).await?
+        }
+        None => client.post_empty(&url).await?,
+    };
+    if json_output {
+        return print_json(&response);
+    }
+    let already_installed = response
+        .get("already_installed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let package = response
+        .get("package")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| "invalid server response: missing `package`".to_string())?;
+    let package_name = required_str(package, "name")?;
+    let package_version = required_str(package, "version")?;
+    if already_installed {
+        println!("driver package {package_name} {package_version} is already installed");
+        return Ok(());
+    }
+    let protocol = nullable_str(package, "protocol").unwrap_or("-");
+    println!("installed driver package {package_name} {package_version} (protocol {protocol})");
+    Ok(())
+}
+
+pub(crate) async fn driver_list(json_output: bool) -> ExitCode {
+    finish(driver_list_inner(json_output).await)
+}
+
+async fn driver_list_inner(json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "drivers"])?;
+    let response = client.get_json(&url).await?;
+    if json_output {
+        return print_json(&response);
+    }
+    let drivers = response
+        .get("drivers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `drivers`".to_string())?;
+    if drivers.is_empty() {
+        println!("no driver packages installed");
+        return Ok(());
+    }
+    for package in drivers {
+        println!("{}", format_driver_package("driver", package)?);
+    }
+    Ok(())
+}
+
+pub(crate) async fn driver_show(name: &str, json_output: bool) -> ExitCode {
+    finish(driver_show_inner(name, json_output).await)
+}
+
+async fn driver_show_inner(name: &str, json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "drivers", name])?;
+    let response = client.get_json(&url).await?;
+    if json_output {
+        return print_json(&response);
+    }
+    let driver_name = required_str(&response, "driver")?;
+    println!("driver {driver_name}");
+    let installed = response
+        .get("installed")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `installed`".to_string())?;
+    if installed.is_empty() {
+        println!("no driver packages installed");
+    } else {
+        for package in installed {
+            println!("{}", format_driver_package("driver", package)?);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn package_list(json_output: bool) -> ExitCode {
+    finish(package_list_inner(json_output).await)
+}
+
+async fn package_list_inner(json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "packages"])?;
+    let response = client.get_json(&url).await?;
+    if json_output {
+        return print_json(&response);
+    }
+    let packages = response
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `packages`".to_string())?;
+    if packages.is_empty() {
+        println!("no packages installed");
+        return Ok(());
+    }
+    for package in packages {
+        let kind = required_str(package, "kind")?;
+        let line = match kind {
+            "engine" => format_engine_package("package engine", package)?,
+            "driver" => format_driver_package("package driver", package)?,
+            other => {
+                return Err(format!(
+                    "invalid server response: unknown package kind `{other}`"
+                ));
+            }
+        };
+        println!("{line}");
+    }
+    Ok(())
+}
+
+pub(crate) async fn package_remove(
+    kind: &str,
+    name: &str,
+    version: &str,
+    json_output: bool,
+) -> ExitCode {
+    finish(package_remove_inner(kind, name, version, json_output).await)
+}
+
+async fn package_remove_inner(
+    kind: &str,
+    name: &str,
+    version: &str,
+    json_output: bool,
+) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "packages", kind, name, version])?;
+    let response = client.delete_json(&url).await?;
+    if json_output {
+        print_json(&response)?;
+    } else {
+        println!("removed package {kind} {name} {version}");
+    }
+    Ok(())
 }
 
 pub(crate) async fn pull(name: &str, dry_run: bool, json_output: bool) -> ExitCode {
@@ -331,6 +573,18 @@ fn print_pull_plan(plan: &Value) -> Result<(), String> {
         "engine: {engine_name} {engine_version} variant={variant} package={package} {package_version} installed={}",
         if installed { "yes" } else { "no" }
     );
+    if let Some(driver) = engine.get("driver").filter(|value| !value.is_null()) {
+        let driver_name = required_str(driver, "name")?;
+        let driver_version = required_str(driver, "version")?;
+        let driver_installed = driver
+            .get("installed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        println!(
+            "driver: {driver_name} {driver_version} installed={}",
+            if driver_installed { "yes" } else { "no" }
+        );
+    }
     let files = plan
         .get("files")
         .and_then(Value::as_array)
@@ -495,7 +749,17 @@ async fn load_model_inner(name: &str, json_output: bool) -> Result<(), String> {
         let model = required_str(&response, "model")?;
         let pid = required_u64(&response, "pid")?;
         let port = required_u64(&response, "port")?;
-        println!("loaded model {model} (pid {pid}, port {port})");
+        if let Some(driver) = response.get("driver").filter(|value| !value.is_null()) {
+            let driver_name = required_str(driver, "name")?;
+            let driver_version = required_str(driver, "version")?;
+            let driver_pid = required_u64(driver, "pid")?;
+            let driver_port = required_u64(driver, "port")?;
+            println!(
+                "loaded model {model} (pid {pid}, port {port}) driver {driver_name} {driver_version} (pid {driver_pid}, port {driver_port})"
+            );
+        } else {
+            println!("loaded model {model} (pid {pid}, port {port})");
+        }
     }
     Ok(())
 }
@@ -544,9 +808,19 @@ async fn ps_inner(json_output: bool) -> Result<(), String> {
         let variant = required_str(model, "variant")?;
         let package = required_str(model, "package")?;
         let package_version = required_str(model, "package_version")?;
-        println!(
-            "model {name} pid={pid} port={port} engine={engine} {engine_version} variant={variant} package={package} {package_version}"
-        );
+        if let Some(driver) = model.get("driver").filter(|value| !value.is_null()) {
+            let driver_name = required_str(driver, "name")?;
+            let driver_version = required_str(driver, "version")?;
+            let driver_pid = required_u64(driver, "pid")?;
+            let driver_port = required_u64(driver, "port")?;
+            println!(
+                "model {name} pid={pid} port={port} engine={engine} {engine_version} variant={variant} package={package} {package_version} driver={driver_name} {driver_version} driver_pid={driver_pid} driver_port={driver_port}"
+            );
+        } else {
+            println!(
+                "model {name} pid={pid} port={port} engine={engine} {engine_version} variant={variant} package={package} {package_version}"
+            );
+        }
     }
     Ok(())
 }
@@ -685,9 +959,17 @@ fn print_complete(event: &Value) -> Result<(), String> {
     let variant = required_str(event, "variant")?;
     let package = required_str(event, "package")?;
     let package_version = required_str(event, "package_version")?;
-    println!(
-        "pulled {model} ({engine} {engine_version}, variant {variant}, package {package} {package_version})"
-    );
+    if let Some(driver) = event.get("driver").filter(|value| !value.is_null()) {
+        let driver_name = required_str(driver, "name")?;
+        let driver_version = required_str(driver, "version")?;
+        println!(
+            "pulled {model} ({engine} {engine_version}, variant {variant}, package {package} {package_version}, driver {driver_name} {driver_version})"
+        );
+    } else {
+        println!(
+            "pulled {model} ({engine} {engine_version}, variant {variant}, package {package} {package_version})"
+        );
+    }
     Ok(())
 }
 

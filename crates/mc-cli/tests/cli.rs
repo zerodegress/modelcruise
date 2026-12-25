@@ -484,6 +484,70 @@ fn sse_template(chunks: &[Option<&str>]) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_raw(sse_response_body(chunks), "text/event-stream")
 }
 
+fn engine_package_json(
+    name: &str,
+    version: &str,
+    variant: Option<&str>,
+    provides: &[(&str, &str)],
+    entrypoint: Option<&str>,
+    digest: &str,
+) -> Value {
+    let provides: Vec<Value> = provides
+        .iter()
+        .map(|(engine, version)| serde_json::json!({"engine": engine, "version": version}))
+        .collect();
+    serde_json::json!({
+        "kind": "engine",
+        "name": name,
+        "version": version,
+        "variant": variant,
+        "provides": provides,
+        "protocol": null,
+        "wraps": [],
+        "entrypoint": entrypoint,
+        "args": [],
+        "lifecycle": {
+            "ready_path": null,
+            "ready_timeout_secs": null,
+            "shutdown_grace_secs": null,
+        },
+        "template_target": null,
+        "digest": digest,
+    })
+}
+
+fn driver_package_json(
+    name: &str,
+    version: &str,
+    protocol: Option<&str>,
+    wraps: &[(&str, &str)],
+    entrypoint: Option<&str>,
+    digest: &str,
+) -> Value {
+    let wraps: Vec<Value> = wraps
+        .iter()
+        .map(|(engine, version)| serde_json::json!({"engine": engine, "version": version}))
+        .collect();
+    serde_json::json!({
+        "kind": "driver",
+        "name": name,
+        "version": version,
+        "variant": null,
+        "provides": [],
+        "protocol": protocol,
+        "wraps": wraps,
+        "entrypoint": entrypoint,
+        "args": [],
+        "lifecycle": {
+            "ready_path": null,
+            "ready_timeout_secs": null,
+            "shutdown_grace_secs": null,
+        },
+        "template_target": null,
+        "digest": digest,
+    })
+}
+
 #[test]
 fn source_lint_passes_for_valid_registry() {
     let dir = valid_registry();
@@ -1556,4 +1620,672 @@ async fn client_ps_error() {
     let output = run_mock(&mock_server, &["ps", "--json"]);
     assert_client_error(&output);
     assert_eq!(stderr_text(&output), "error: mock ps failure\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_show_command() {
+    let mock_server = MockServer::start().await;
+    let engine_digest = format!("sha256:{DEMO_MODEL_SHA256}");
+    let package = engine_package_json(
+        "llama.cpp-cuda",
+        "2026.12.0",
+        Some("cuda"),
+        &[("llama.cpp", "b5140"), ("llama.cpp", "b5200")],
+        Some("llama-server"),
+        &engine_digest,
+    );
+    let engine_body = serde_json::json!({
+        "engine": {
+            "schema": 1,
+            "name": "llama.cpp",
+            "description": "llama.cpp server (GGUF)",
+            "tasks": ["chat", "embedding"],
+            "protocol": "openai-http",
+            "version_scheme": "llama-build",
+            "prefer": ["cuda", "cpu"],
+            "driver": {"name": "polystrata-go", "version": ">=0.4, <0.6"},
+            "exec": {"command": ["llama-server"], "args": []},
+            "params": {},
+            "lifecycle": {},
+            "resources": {},
+        },
+        "installed": [package],
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/engines/llama.cpp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(engine_body.clone()))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["engine", "show", "llama.cpp"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        format!(
+            "engine llama.cpp\nprotocol=openai-http version_scheme=llama-build tasks=chat,embedding\ndriver=polystrata-go version=>=0.4, <0.6\npackage llama.cpp-cuda 2026.12.0 variant=cuda provides=llama.cpp@b5140,llama.cpp@b5200 entrypoint=llama-server digest={engine_digest}\n"
+        )
+    );
+
+    let output = run_mock(&mock_server, &["engine", "show", "llama.cpp", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse engine show json");
+    assert_eq!(value, engine_body);
+    assert!(stdout_text(&output).starts_with("{\n  "));
+
+    let plain_engine = serde_json::json!({
+        "engine": {
+            "schema": 1,
+            "name": "plain-engine",
+            "tasks": ["chat"],
+            "protocol": "openai-http",
+            "version_scheme": "semver",
+            "prefer": [],
+            "driver": {"name": "polystrata-go", "version": null},
+            "exec": {"command": ["plain-engine"], "args": []},
+            "params": {},
+            "lifecycle": {},
+            "resources": {},
+        },
+        "installed": [],
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/engines/plain-engine"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(plain_engine))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["engine", "show", "plain-engine"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout_text(&output),
+        "engine plain-engine\nprotocol=openai-http version_scheme=semver tasks=chat\ndriver=polystrata-go version=-\nno engine packages installed\n"
+    );
+
+    let nodriver_engine = serde_json::json!({
+        "engine": {
+            "schema": 1,
+            "name": "nodriver-engine",
+            "tasks": ["embedding"],
+            "protocol": "cli",
+            "version_scheme": "semver",
+            "prefer": [],
+            "driver": null,
+            "exec": {"command": ["nodriver"], "args": []},
+            "params": {},
+            "lifecycle": {},
+            "resources": {},
+        },
+        "installed": [],
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/engines/nodriver-engine"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(nodriver_engine))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["engine", "show", "nodriver-engine"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout_text(&output),
+        "engine nodriver-engine\nprotocol=cli version_scheme=semver tasks=embedding\nno engine packages installed\n"
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/engines/missing-engine"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "engine `missing-engine` not found",
+        })))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["engine", "show", "missing-engine"]);
+    assert_client_error(&output);
+    assert_eq!(
+        stderr_text(&output),
+        "error: engine `missing-engine` not found\n"
+    );
+    let output = run_mock(
+        &mock_server,
+        &["engine", "show", "missing-engine", "--json"],
+    );
+    assert_client_error(&output);
+    assert_eq!(
+        stderr_text(&output),
+        "error: engine `missing-engine` not found\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_list_and_show_commands() {
+    let mock_server = MockServer::start().await;
+    let driver_digest = format!("sha256:{MOCK_SHA256}");
+    let polystrata = driver_package_json(
+        "polystrata-go",
+        "0.5.0",
+        Some("openai-http"),
+        &[("polystrata", ">=0.2.20-poly.14"), ("llama.cpp", ">=b4500")],
+        Some("polystrata-go"),
+        &driver_digest,
+    );
+    let bare = driver_package_json(
+        "bare-driver",
+        "1.2.3",
+        None,
+        &[("example-engine", ">=1.0")],
+        None,
+        &driver_digest,
+    );
+    let sparse = serde_json::json!({
+        "kind": "driver",
+        "name": "sparse-driver",
+        "version": "3.0.0",
+        "wraps": [{"engine": "example-engine", "version": ">=1.0"}],
+        "digest": driver_digest.clone(),
+    });
+    let list_body = serde_json::json!({"drivers": [polystrata.clone(), bare, sparse]});
+    Mock::given(method("GET"))
+        .and(path("/api/v1/drivers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(list_body.clone()))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["driver", "list"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        format!(
+            "driver polystrata-go 0.5.0 protocol=openai-http wraps=polystrata@>=0.2.20-poly.14,llama.cpp@>=b4500 entrypoint=polystrata-go digest={driver_digest}\ndriver bare-driver 1.2.3 protocol=- wraps=example-engine@>=1.0 entrypoint=- digest={driver_digest}\ndriver sparse-driver 3.0.0 protocol=- wraps=example-engine@>=1.0 entrypoint=- digest={driver_digest}\n"
+        )
+    );
+    let output = run_mock(&mock_server, &["driver", "list", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse driver list json");
+    assert_eq!(value, list_body);
+
+    let detail_body = serde_json::json!({"driver": "polystrata-go", "installed": [polystrata]});
+    Mock::given(method("GET"))
+        .and(path("/api/v1/drivers/polystrata-go"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail_body.clone()))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["driver", "show", "polystrata-go"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        format!(
+            "driver polystrata-go\ndriver polystrata-go 0.5.0 protocol=openai-http wraps=polystrata@>=0.2.20-poly.14,llama.cpp@>=b4500 entrypoint=polystrata-go digest={driver_digest}\n"
+        )
+    );
+    let output = run_mock(&mock_server, &["driver", "show", "polystrata-go", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse driver show json");
+    assert_eq!(value, detail_body);
+
+    let empty_body = serde_json::json!({"driver": "empty-driver", "installed": []});
+    Mock::given(method("GET"))
+        .and(path("/api/v1/drivers/empty-driver"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(empty_body))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["driver", "show", "empty-driver"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout_text(&output),
+        "driver empty-driver\nno driver packages installed\n"
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/drivers/missing-driver"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "mock driver failure",
+        })))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["driver", "show", "missing-driver"]);
+    assert_client_error(&output);
+    assert_eq!(stderr_text(&output), "error: mock driver failure\n");
+    let output = run_mock(
+        &mock_server,
+        &["driver", "show", "missing-driver", "--json"],
+    );
+    assert_client_error(&output);
+    assert_eq!(stderr_text(&output), "error: mock driver failure\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_list_empty() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/drivers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"drivers": []})))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["driver", "list"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "no driver packages installed\n");
+    assert!(output.stderr.is_empty());
+    let output = run_mock(&mock_server, &["driver", "list", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse driver list json");
+    assert_eq!(value, serde_json::json!({"drivers": []}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_install_command() {
+    let mock_server = MockServer::start().await;
+    let driver_digest = format!("sha256:{MOCK_SHA256}");
+    let installed_pkg = driver_package_json(
+        "polystrata-go",
+        "0.5.0",
+        Some("openai-http"),
+        &[("polystrata", ">=0.2.20-poly.14")],
+        Some("polystrata-go"),
+        &driver_digest,
+    );
+    let installed_body = serde_json::json!({
+        "driver": "polystrata-go",
+        "already_installed": false,
+        "package": installed_pkg,
+    });
+    Mock::given(method("POST"))
+        .and(path("/api/v1/drivers/polystrata-go/install"))
+        .and(body_json(serde_json::json!({"version": ">=0.4, <0.6"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(installed_body.clone()))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(
+        &mock_server,
+        &[
+            "driver",
+            "install",
+            "polystrata-go",
+            "--version",
+            ">=0.4, <0.6",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        "installed driver package polystrata-go 0.5.0 (protocol openai-http)\n"
+    );
+    let output = run_mock(
+        &mock_server,
+        &[
+            "driver",
+            "install",
+            "polystrata-go",
+            "--version",
+            ">=0.4, <0.6",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value =
+        serde_json::from_str(stdout_text(&output)).expect("parse driver install json");
+    assert_eq!(value, installed_body);
+
+    let already_pkg = driver_package_json(
+        "bare-driver",
+        "1.2.3",
+        None,
+        &[("example-engine", ">=1.0")],
+        None,
+        &driver_digest,
+    );
+    let already_body = serde_json::json!({
+        "driver": "bare-driver",
+        "already_installed": true,
+        "package": already_pkg,
+    });
+    Mock::given(method("POST"))
+        .and(path("/api/v1/drivers/bare-driver/install"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(already_body))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["driver", "install", "bare-driver"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout_text(&output),
+        "driver package bare-driver 1.2.3 is already installed\n"
+    );
+
+    let plain_pkg = driver_package_json(
+        "plain-driver",
+        "2.0.0",
+        None,
+        &[("example-engine", ">=1.0")],
+        Some("plain-driver"),
+        &driver_digest,
+    );
+    let plain_body = serde_json::json!({
+        "driver": "plain-driver",
+        "already_installed": false,
+        "package": plain_pkg,
+    });
+    Mock::given(method("POST"))
+        .and(path("/api/v1/drivers/plain-driver/install"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(plain_body))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["driver", "install", "plain-driver"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout_text(&output),
+        "installed driver package plain-driver 2.0.0 (protocol -)\n"
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/api/v1/drivers/missing-driver/install"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "driver `missing-driver` not found",
+        })))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["driver", "install", "missing-driver"]);
+    assert_client_error(&output);
+    assert_eq!(
+        stderr_text(&output),
+        "error: driver `missing-driver` not found\n"
+    );
+    let output = run_mock(
+        &mock_server,
+        &[
+            "driver",
+            "install",
+            "missing-driver",
+            "--version",
+            ">=1.0",
+            "--json",
+        ],
+    );
+    assert_client_error(&output);
+    assert_eq!(
+        stderr_text(&output),
+        "error: driver `missing-driver` not found\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn package_list_command() {
+    let mock_server = MockServer::start().await;
+    let driver_digest = format!("sha256:{MOCK_SHA256}");
+    let engine_digest = format!("sha256:{DEMO_MODEL_SHA256}");
+    let driver_pkg = driver_package_json(
+        "polystrata-go",
+        "0.5.0",
+        Some("openai-http"),
+        &[("polystrata", ">=0.2.20-poly.14")],
+        Some("polystrata-go"),
+        &driver_digest,
+    );
+    let engine_pkg = engine_package_json(
+        "example-engine",
+        "1.0.0",
+        None,
+        &[("example", "1.0.0"), ("example", "2.0.0")],
+        None,
+        &engine_digest,
+    );
+    let list_body = serde_json::json!({"packages": [driver_pkg, engine_pkg]});
+    Mock::given(method("GET"))
+        .and(path("/api/v1/packages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(list_body.clone()))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["package", "list"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        format!(
+            "package driver polystrata-go 0.5.0 protocol=openai-http wraps=polystrata@>=0.2.20-poly.14 entrypoint=polystrata-go digest={driver_digest}\npackage engine example-engine 1.0.0 variant=- provides=example@1.0.0,example@2.0.0 entrypoint=- digest={engine_digest}\n"
+        )
+    );
+    let output = run_mock(&mock_server, &["package", "list", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse package list json");
+    assert_eq!(value, list_body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn package_list_empty() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/packages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"packages": []})))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["package", "list"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "no packages installed\n");
+    assert!(output.stderr.is_empty());
+    let output = run_mock(&mock_server, &["package", "list", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse package list json");
+    assert_eq!(value, serde_json::json!({"packages": []}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn package_remove_command() {
+    let mock_server = MockServer::start().await;
+    let removed_body = serde_json::json!({"removed": "driver/polystrata-go/0.5.0"});
+    Mock::given(method("DELETE"))
+        .and(path("/api/v1/packages/driver/polystrata-go/0.5.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(removed_body.clone()))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(
+        &mock_server,
+        &["package", "remove", "driver", "polystrata-go", "0.5.0"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        "removed package driver polystrata-go 0.5.0\n"
+    );
+    let output = run_mock(
+        &mock_server,
+        &[
+            "package",
+            "remove",
+            "driver",
+            "polystrata-go",
+            "0.5.0",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value =
+        serde_json::from_str(stdout_text(&output)).expect("parse package remove json");
+    assert_eq!(value, removed_body);
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/v1/packages/engine/llama.cpp-cuda/2026.12.0"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+            "error": "package `engine/llama.cpp-cuda/2026.12.0` is required by model `demo`",
+        })))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(
+        &mock_server,
+        &["package", "remove", "engine", "llama.cpp-cuda", "2026.12.0"],
+    );
+    assert_client_error(&output);
+    assert_eq!(
+        stderr_text(&output),
+        "error: package `engine/llama.cpp-cuda/2026.12.0` is required by model `demo`\n"
+    );
+    let output = run_mock(
+        &mock_server,
+        &[
+            "package",
+            "remove",
+            "engine",
+            "llama.cpp-cuda",
+            "2026.12.0",
+            "--json",
+        ],
+    );
+    assert_client_error(&output);
+    assert_eq!(
+        stderr_text(&output),
+        "error: package `engine/llama.cpp-cuda/2026.12.0` is required by model `demo`\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn load_and_ps_driver_branches() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/models/demo-model/load"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model": "demo-model",
+            "pid": 1234,
+            "port": 4567,
+            "driver": {
+                "name": "polystrata-go",
+                "version": "0.5.0",
+                "pid": 2345,
+                "port": 5678,
+            },
+        })))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["load", "demo-model"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        "loaded model demo-model (pid 1234, port 4567) driver polystrata-go 0.5.0 (pid 2345, port 5678)\n"
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "models": [{
+                "name": "demo-model",
+                "pid": 101,
+                "port": 2001,
+                "engine": "llama.cpp",
+                "engine_version": "b5140",
+                "variant": "cuda",
+                "package": "llama.cpp-cuda",
+                "package_version": "2026.12.0",
+                "driver": {
+                    "name": "polystrata-go",
+                    "version": "0.5.0",
+                    "pid": 202,
+                    "port": 2002,
+                },
+            }],
+        })))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["ps"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        "model demo-model pid=101 port=2001 engine=llama.cpp b5140 variant=cuda package=llama.cpp-cuda 2026.12.0 driver=polystrata-go 0.5.0 driver_pid=202 driver_port=2002\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_dry_run_and_complete_driver_branches() {
+    let mock_server = MockServer::start().await;
+    let plan_body = serde_json::json!({
+        "model": "driver-demo",
+        "revision": null,
+        "files": [{"path": "demo.gguf", "size": 27, "sha256": null}],
+        "engine": {
+            "engine": "llama.cpp",
+            "engine_version": "b5140",
+            "variant": "cuda",
+            "package": "llama.cpp-cuda",
+            "package_version": "2026.12.0",
+            "installed": true,
+            "driver": {"name": "polystrata-go", "version": "0.5.0", "installed": false},
+        },
+    });
+    Mock::given(method("POST"))
+        .and(path("/api/v1/models/pull"))
+        .and(body_json(serde_json::json!({
+            "name": "driver-demo",
+            "definition": "catalog",
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(plan_body.clone()))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["pull", "driver-demo", "--dry-run"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        "model: driver-demo\nrevision: -\nengine: llama.cpp b5140 variant=cuda package=llama.cpp-cuda 2026.12.0 installed=yes\ndriver: polystrata-go 0.5.0 installed=no\nfile: demo.gguf size=27 sha256=-\n"
+    );
+    let output = run_mock(
+        &mock_server,
+        &["pull", "driver-demo", "--dry-run", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse pull plan json");
+    assert_eq!(value, plan_body);
+
+    let ready_plan = serde_json::json!({
+        "model": "driver-ready",
+        "revision": null,
+        "files": [],
+        "engine": {
+            "engine": "llama.cpp",
+            "engine_version": "b5140",
+            "variant": "cuda",
+            "package": "llama.cpp-cuda",
+            "package_version": "2026.12.0",
+            "installed": true,
+            "driver": {"name": "polystrata-go", "version": "0.5.0", "installed": true},
+        },
+    });
+    Mock::given(method("POST"))
+        .and(path("/api/v1/models/pull"))
+        .and(body_json(serde_json::json!({
+            "name": "driver-ready",
+            "definition": "catalog",
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ready_plan))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["pull", "driver-ready", "--dry-run"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout_text(&output),
+        "model: driver-ready\nrevision: -\nengine: llama.cpp b5140 variant=cuda package=llama.cpp-cuda 2026.12.0 installed=yes\ndriver: polystrata-go 0.5.0 installed=yes\n"
+    );
+
+    let complete_line = serde_json::json!({
+        "event": "complete",
+        "model": "driver-demo",
+        "engine": "llama.cpp",
+        "engine_version": "b5140",
+        "variant": "cuda",
+        "package": "llama.cpp-cuda",
+        "package_version": "2026.12.0",
+        "driver": {"name": "polystrata-go", "version": "0.5.0"},
+    })
+    .to_string();
+    let (url, handle) = mock_ndjson_server(format!("{complete_line}\n"));
+    let mut command = mc_command(&["pull", "driver-demo"]);
+    command.env("MC_SERVER", &url);
+    command.env_remove("MC_HOME");
+    command.env_remove("MC_REGISTRY");
+    let output = command.output().expect("run mc");
+    handle.join().expect("mock server thread");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        "pulled driver-demo (llama.cpp b5140, variant cuda, package llama.cpp-cuda 2026.12.0, driver polystrata-go 0.5.0)\n"
+    );
 }

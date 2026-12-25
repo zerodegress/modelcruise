@@ -27,6 +27,8 @@ enum Command {
     Serve(ServeArgs),
     Source(SourceArgs),
     Engine(EngineArgs),
+    Driver(DriverArgs),
+    Package(PackageArgs),
     Pull(PullArgs),
     Create(CreateArgs),
     List(ListArgs),
@@ -113,6 +115,7 @@ struct EngineArgs {
 enum EngineCommand {
     Install(EngineInstallArgs),
     List(EngineListArgs),
+    Show(EngineShowArgs),
 }
 
 #[derive(Args)]
@@ -128,6 +131,75 @@ struct EngineInstallArgs {
 
 #[derive(Args)]
 struct EngineListArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct EngineShowArgs {
+    name: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct DriverArgs {
+    #[command(subcommand)]
+    command: DriverCommand,
+}
+
+#[derive(Subcommand)]
+enum DriverCommand {
+    Install(DriverInstallArgs),
+    List(DriverListArgs),
+    Show(DriverShowArgs),
+}
+
+#[derive(Args)]
+struct DriverInstallArgs {
+    name: String,
+    #[arg(long = "version", value_name = "REQ")]
+    driver_version: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct DriverListArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct DriverShowArgs {
+    name: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PackageArgs {
+    #[command(subcommand)]
+    command: PackageCommand,
+}
+
+#[derive(Subcommand)]
+enum PackageCommand {
+    List(PackageListArgs),
+    Remove(PackageRemoveArgs),
+}
+
+#[derive(Args)]
+struct PackageListArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PackageRemoveArgs {
+    kind: String,
+    name: String,
+    version: String,
     #[arg(long)]
     json: bool,
 }
@@ -203,6 +275,8 @@ async fn main() -> ExitCode {
         Command::Serve(args) => serve::run(args.host, args.port, args.registry).await,
         Command::Source(args) => source_command(args).await,
         Command::Engine(args) => engine_command(args).await,
+        Command::Driver(args) => driver_command(args).await,
+        Command::Package(args) => package_command(args).await,
         Command::Pull(args) => commands::pull(&args.name, args.dry_run, args.json).await,
         Command::Create(args) => commands::create(&args.file, args.json).await,
         Command::List(args) => commands::list_models(args.json).await,
@@ -246,5 +320,25 @@ async fn engine_command(args: EngineArgs) -> ExitCode {
             .await
         }
         EngineCommand::List(args) => commands::engine_list(args.json).await,
+        EngineCommand::Show(args) => commands::engine_show(&args.name, args.json).await,
+    }
+}
+
+async fn driver_command(args: DriverArgs) -> ExitCode {
+    match args.command {
+        DriverCommand::Install(args) => {
+            commands::driver_install(&args.name, args.driver_version.as_deref(), args.json).await
+        }
+        DriverCommand::List(args) => commands::driver_list(args.json).await,
+        DriverCommand::Show(args) => commands::driver_show(&args.name, args.json).await,
+    }
+}
+
+async fn package_command(args: PackageArgs) -> ExitCode {
+    match args.command {
+        PackageCommand::List(args) => commands::package_list(args.json).await,
+        PackageCommand::Remove(args) => {
+            commands::package_remove(&args.kind, &args.name, &args.version, args.json).await
+        }
     }
 }
