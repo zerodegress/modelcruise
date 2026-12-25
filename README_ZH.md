@@ -4,11 +4,16 @@ ModelCruise 是用 Rust、axum 和 tokio 编写的多引擎模型运行时。模
 
 ## 状态
 
-初始开发阶段（M0 地基）。当前仅具备以下能力：
+M1 竖切阶段。当前仅具备以下能力：
 
-- Rust workspace，以及针对 `model.toml`、`engine.toml`、`package.toml`、`registry.toml`、`sources.toml` 和模型锁类型的严格 TOML 配置 schema 与解析器。
-- 通过 `mc source lint [PATH] [--json]` 对本地 registry 进行离线 lint。
-- 通过 `mc serve [--host <IP>] [--port <PORT>]`（默认 `127.0.0.1:11434`）提供最小 HTTP 服务，暴露 `GET /healthz` 和 `GET /api/v1/status`。在鉴权实现前，拒绝绑定非回环地址。
+- 统一的模型源 URI：`hf://`、`ms://`、`https://` 和 `file:///`。
+- Git registry 源。
+- 引擎包的安装与列表。
+- 模型拉取（含锁定）、列表、查看、创建与删除。
+- llama.cpp 引擎运行时（load、unload、ps、run）与带 SSE 的聊天补全。
+- `/api/v1` 下的管理 API。
+
+在鉴权实现前，拒绝绑定非回环地址。driver 包暂不可安装。
 
 ## 用法
 
@@ -24,18 +29,67 @@ cargo build -p mc-cli
 ./target/debug/mc --help
 ```
 
+环境变量：
+
+- `MC_HOME`：服务的数据目录。
+- `MC_SERVER`：CLI 客户端命令使用的管理服务基址（默认 `http://127.0.0.1:11434`）。
+
+启动服务（默认 `127.0.0.1:11434`）：
+
+```sh
+./target/debug/mc serve [--host 127.0.0.1] [--port 11434] [--registry path/to/registry]
+```
+
+管理 Git registry 源：
+
+```sh
+./target/debug/mc source add example https://example.com/example/registry.git
+./target/debug/mc source list
+./target/debug/mc source update example
+./target/debug/mc source remove example
+```
+
 对本地 registry 运行 lint（PATH 默认为当前目录）：
 
 ```sh
-./target/debug/mc source lint <PATH>
-./target/debug/mc source lint <PATH> --json
+./target/debug/mc source lint path/to/registry
 ```
 
-启动 HTTP 服务：
+安装和列出引擎包：
 
 ```sh
-./target/debug/mc serve [--host 127.0.0.1] [--port 11434]
+./target/debug/mc engine install llama.cpp --variant cpu
+./target/debug/mc engine list
 ```
+
+管理模型（模型源使用 `hf://`、`ms://`、`https://` 或 `file:///` URI）：
+
+```sh
+./target/debug/mc pull example-model
+./target/debug/mc pull example-model --dry-run
+./target/debug/mc create -f path/to/model.toml
+./target/debug/mc list
+./target/debug/mc show example-model
+./target/debug/mc rm example-model
+```
+
+运行和管理已加载的模型：
+
+```sh
+./target/debug/mc run example-model --prompt "hello"
+./target/debug/mc load example-model
+./target/debug/mc ps
+./target/debug/mc unload example-model
+```
+
+HTTP API：
+
+- `GET /healthz`, `GET /api/v1/status`
+- `/api/v1/sources`：列出、添加、更新和删除 Git registry 源
+- `/api/v1/engines`：列出、查看和安装引擎包
+- `/api/v1/models`：列出、查看、创建、拉取（NDJSON 流）、加载、卸载和删除模型
+- `GET /api/v1/ps`
+- `POST /v1/chat/completions`（`stream` 为 `true` 时使用 SSE）
 
 运行测试：
 
