@@ -1,11 +1,18 @@
-use std::io::Write;
-use std::net::{IpAddr, SocketAddr};
+mod client;
+mod commands;
+mod lint;
+mod serve;
+
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use mc_sources::registry;
-use tracing_subscriber::EnvFilter;
+
+pub(crate) fn fail(message: impl std::fmt::Display) -> ExitCode {
+    eprintln!("error: {message}");
+    ExitCode::FAILURE
+}
 
 #[derive(Parser)]
 #[command(name = "mc", version, disable_help_subcommand = true)]
@@ -18,17 +25,12 @@ struct Cli {
 enum Command {
     Serve(ServeArgs),
     Source(SourceArgs),
-}
-
-#[derive(Subcommand)]
-enum SourceCommand {
-    Lint(LintArgs),
-}
-
-#[derive(Args)]
-struct SourceArgs {
-    #[command(subcommand)]
-    command: SourceCommand,
+    Engine(EngineArgs),
+    Pull(PullArgs),
+    Create(CreateArgs),
+    List(ListArgs),
+    Show(ShowArgs),
+    Rm(RmArgs),
 }
 
 #[derive(Args)]
@@ -37,6 +39,55 @@ struct ServeArgs {
     host: IpAddr,
     #[arg(long, default_value_t = 11434)]
     port: u16,
+    #[arg(long, value_name = "PATH")]
+    registry: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct SourceArgs {
+    #[command(subcommand)]
+    command: SourceCommand,
+}
+
+#[derive(Subcommand)]
+enum SourceCommand {
+    Add(SourceAddArgs),
+    List(SourceListArgs),
+    Update(SourceUpdateArgs),
+    Remove(SourceRemoveArgs),
+    Lint(LintArgs),
+}
+
+#[derive(Args)]
+struct SourceAddArgs {
+    id: String,
+    git: String,
+    #[arg(long = "ref", value_name = "REF")]
+    git_ref: Option<String>,
+    #[arg(long, value_name = "ROOT")]
+    root: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct SourceListArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct SourceUpdateArgs {
+    id: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct SourceRemoveArgs {
+    id: String,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -47,113 +98,117 @@ struct LintArgs {
     json: bool,
 }
 
+#[derive(Args)]
+struct EngineArgs {
+    #[command(subcommand)]
+    command: EngineCommand,
+}
+
+#[derive(Subcommand)]
+enum EngineCommand {
+    Install(EngineInstallArgs),
+    List(EngineListArgs),
+}
+
+#[derive(Args)]
+struct EngineInstallArgs {
+    name: String,
+    #[arg(long, value_name = "V")]
+    variant: Option<String>,
+    #[arg(long = "engine-version", value_name = "REQ")]
+    engine_version: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct EngineListArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PullArgs {
+    name: String,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct CreateArgs {
+    #[arg(short = 'f', value_name = "PATH")]
+    file: PathBuf,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct ListArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct ShowArgs {
+    name: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct RmArgs {
+    name: String,
+    #[arg(long)]
+    json: bool,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve(args) => serve_command(args).await,
-        Command::Source(args) => source_command(args),
+        Command::Serve(args) => serve::run(args.host, args.port, args.registry).await,
+        Command::Source(args) => source_command(args).await,
+        Command::Engine(args) => engine_command(args).await,
+        Command::Pull(args) => commands::pull(&args.name, args.dry_run, args.json).await,
+        Command::Create(args) => commands::create(&args.file, args.json).await,
+        Command::List(args) => commands::list_models(args.json).await,
+        Command::Show(args) => commands::show_model(&args.name, args.json).await,
+        Command::Rm(args) => commands::remove_model(&args.name, args.json).await,
     }
 }
 
-fn source_command(args: SourceArgs) -> ExitCode {
-    let SourceCommand::Lint(args) = args.command;
-    lint_command(args)
-}
-
-async fn serve_command(args: ServeArgs) -> ExitCode {
-    if !args.host.is_loopback() {
-        eprintln!(
-            "error: refusing to bind non-loopback address {}: authentication is not implemented",
-            args.host
-        );
-        return ExitCode::FAILURE;
-    }
-    let bind_addr = SocketAddr::new(args.host, args.port);
-    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
-        Ok(listener) => listener,
-        Err(err) => {
-            eprintln!("error: failed to bind {bind_addr}: {err}");
-            return ExitCode::FAILURE;
+async fn source_command(args: SourceArgs) -> ExitCode {
+    match args.command {
+        SourceCommand::Add(args) => {
+            commands::source_add(
+                &args.id,
+                &args.git,
+                args.git_ref.as_deref(),
+                args.root.as_deref(),
+                args.json,
+            )
+            .await
         }
-    };
-    let addr = match listener.local_addr() {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("error: failed to determine listening address: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    {
-        let mut stdout = std::io::stdout();
-        if let Err(err) = writeln!(stdout, "listening on http://{addr}") {
-            eprintln!("error: failed to write listening address: {err}");
-            return ExitCode::FAILURE;
-        }
-        if let Err(err) = stdout.flush() {
-            eprintln!("error: failed to flush listening address: {err}");
-            return ExitCode::FAILURE;
-        }
-    }
-    let filter = match EnvFilter::try_from_default_env() {
-        Ok(filter) => filter,
-        Err(_) => EnvFilter::new("info"),
-    };
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
-    tracing::info!(%addr, "serving ModelCruise API");
-    match mc_api::serve(listener).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("error: server failed: {err}");
-            ExitCode::FAILURE
-        }
+        SourceCommand::List(args) => commands::source_list(args.json).await,
+        SourceCommand::Update(args) => commands::source_update(args.id.as_deref(), args.json).await,
+        SourceCommand::Remove(args) => commands::source_remove(&args.id, args.json).await,
+        SourceCommand::Lint(args) => lint::run(&args.path, args.json),
     }
 }
 
-fn lint_command(args: LintArgs) -> ExitCode {
-    let report = registry::lint_registry(&args.path);
-    let exit_code = if report.passed() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    };
-    if args.json {
-        return match serde_json::to_string_pretty(&report) {
-            Ok(output) => {
-                println!("{output}");
-                exit_code
-            }
-            Err(err) => {
-                eprintln!("error: failed to serialize lint report: {err}");
-                ExitCode::FAILURE
-            }
-        };
+async fn engine_command(args: EngineArgs) -> ExitCode {
+    match args.command {
+        EngineCommand::Install(args) => {
+            commands::engine_install(
+                &args.name,
+                args.variant.as_deref(),
+                args.engine_version.as_deref(),
+                args.json,
+            )
+            .await
+        }
+        EngineCommand::List(args) => commands::engine_list(args.json).await,
     }
-    println!(
-        "models: {}, engines: {}, engine packages: {}, driver packages: {}",
-        report.counts.models,
-        report.counts.engines,
-        report.counts.engine_packages,
-        report.counts.driver_packages
-    );
-    for diagnostic in &report.diagnostics {
-        let label = match &diagnostic.severity {
-            registry::Severity::Error => "error",
-            registry::Severity::Warning => "warning",
-        };
-        println!("{label}: {}: {}", diagnostic.path, diagnostic.message);
-    }
-    let warnings = report.warning_count();
-    if report.passed() {
-        println!("lint passed ({warnings} warnings)");
-    } else {
-        println!(
-            "lint failed ({} errors, {warnings} warnings)",
-            report.error_count()
-        );
-    }
-    exit_code
 }
