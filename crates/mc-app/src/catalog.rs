@@ -22,10 +22,16 @@ pub(crate) struct CatalogPackage {
     pub source: String,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CatalogEngine {
+    pub definition: EngineDefinition,
+    pub registry_root: PathBuf,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Catalog {
     pub models: Vec<CatalogModel>,
-    pub engines: Vec<EngineDefinition>,
+    pub engines: Vec<CatalogEngine>,
     pub packages: Vec<CatalogPackage>,
 }
 
@@ -81,11 +87,14 @@ impl Catalog {
             if self
                 .engines
                 .iter()
-                .any(|engine| engine.name == definition.name)
+                .any(|engine| engine.definition.name == definition.name)
             {
                 continue;
             }
-            self.engines.push(definition);
+            self.engines.push(CatalogEngine {
+                definition,
+                registry_root: root.to_path_buf(),
+            });
         }
         for manifest in loaded
             .engine_packages

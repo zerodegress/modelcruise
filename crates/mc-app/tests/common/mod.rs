@@ -208,3 +208,122 @@ pub fn source_entry(id: &str, repo: &Path) -> SourceEntry {
         root: None,
     }
 }
+
+pub struct PreseedDriver<'a> {
+    pub name: &'a str,
+    pub version: &'a str,
+    pub protocol: Option<&'a str>,
+    pub wraps: &'a [(&'a str, &'a str)],
+    pub entrypoint: &'a str,
+    pub digest_hex: &'a str,
+    pub template_target: Option<&'a str>,
+    pub template_content: Option<&'a str>,
+}
+
+pub fn preseed_driver(home: &Path, spec: &PreseedDriver<'_>) {
+    let root = home
+        .join("packages")
+        .join("driver")
+        .join(spec.name)
+        .join(spec.version);
+    write_file(&root.join("files").join(spec.entrypoint), b"driver-binary");
+    if let Some(content) = spec.template_content {
+        write_file(&root.join("template"), content.as_bytes());
+    }
+    let wraps: Vec<serde_json::Value> = spec
+        .wraps
+        .iter()
+        .map(|(engine, version)| serde_json::json!({ "engine": engine, "version": version }))
+        .collect();
+    let record = serde_json::json!({
+        "schema": 1,
+        "kind": "driver",
+        "name": spec.name,
+        "version": spec.version,
+        "variant": null,
+        "provides": [],
+        "protocol": spec.protocol,
+        "wraps": wraps,
+        "entrypoint": spec.entrypoint,
+        "args": [],
+        "lifecycle": {
+            "ready_path": null,
+            "ready_timeout_secs": null,
+            "shutdown_grace_secs": null,
+        },
+        "template_target": spec.template_target,
+        "digest": format!("sha256:{}", spec.digest_hex),
+    });
+    write_file(
+        &root.join("install.json"),
+        &serde_json::to_vec_pretty(&record).unwrap(),
+    );
+}
+
+pub struct ModelInstallSpec<'a> {
+    pub engine: &'a str,
+    pub engine_version: &'a str,
+    pub package_name: &'a str,
+    pub package_version: &'a str,
+    pub package_digest: &'a str,
+    pub driver: Option<(&'a str, &'a str, &'a str)>,
+    pub file_name: &'a str,
+    pub file_bytes: &'a [u8],
+}
+
+pub fn install_model_fixture(home: &Path, name: &str, spec: &ModelInstallSpec<'_>) -> String {
+    let sha = sha256_hex(spec.file_bytes);
+    write_file(
+        &home.join("blobs").join("sha256").join(&sha),
+        spec.file_bytes,
+    );
+    let source_block = "[source]\nuri = \"file:///data/models/example.gguf\"\n";
+    let model_text = model_toml(name, "Installed fixture", spec.engine, None, source_block);
+    write_file(
+        &home.join("models").join(name).join("model.toml"),
+        model_text.as_bytes(),
+    );
+    let driver = spec.driver.map(|(name, version, digest)| {
+        serde_json::json!({ "name": name, "version": version, "digest": digest })
+    });
+    let lock = serde_json::json!({
+        "schema": 1,
+        "model": name,
+        "definition": {
+            "source": "local",
+            "commit": null,
+            "digest": format!("sha256:{}", "0".repeat(64)),
+        },
+        "model_sources": [{
+            "source": {
+                "uri": "file:///data/models/example.gguf",
+                "revision": null,
+                "include": [],
+                "exclude": [],
+                "sha256": null,
+            },
+            "revision": null,
+            "files": [{
+                "path": spec.file_name,
+                "digest": format!("sha256:{sha}"),
+                "size": spec.file_bytes.len(),
+            }],
+        }],
+        "engine": {
+            "engine": spec.engine,
+            "engine_version": spec.engine_version,
+            "variant": "cpu",
+            "package": {
+                "name": spec.package_name,
+                "version": spec.package_version,
+                "digest": spec.package_digest,
+            },
+            "driver": driver,
+        },
+    });
+    write_file(
+        &home.join("models").join(name).join("model.lock.json"),
+        &serde_json::to_vec_pretty(&lock).unwrap(),
+    );
+    sha
+}

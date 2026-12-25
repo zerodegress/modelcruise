@@ -5,6 +5,7 @@ use mc_core::lock::{
     LockedDefinition, LockedEngineSelection, LockedModelSource, LockedPackage, ModelLock,
 };
 use mc_core::model::ModelManifest;
+use mc_core::package::PackageKind;
 use mc_core::resolver::{Resolution, ResolveRequest, resolve};
 use mc_sources::models::{FetchEvent, ModelPlan, ModelSourceClient, SourceError};
 use mc_sources::packages::InstalledPackage;
@@ -14,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::catalog::Catalog;
-use crate::engines::{check_no_driver, engine_variant, package_matches, resolver_packages};
+use crate::engines::{driver_package_matches, engine_variant, package_matches, resolver_packages};
 use crate::{AppError, Service, format_issues, is_valid_identifier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -41,6 +42,13 @@ pub struct PullPlanFile {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PullPlanDriver {
+    pub name: String,
+    pub version: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PullPlanEngine {
     pub engine: String,
     pub engine_version: String,
@@ -48,6 +56,8 @@ pub struct PullPlanEngine {
     pub package: String,
     pub package_version: String,
     pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<PullPlanDriver>,
 }
 
 struct PullDefinition {
@@ -61,6 +71,7 @@ struct PreparedPull {
     resolution: Resolution,
     variant: String,
     installed: Option<InstalledPackage>,
+    driver_installed: Option<InstalledPackage>,
 }
 
 struct PullTask {
@@ -73,6 +84,7 @@ struct PullTask {
     resolution: Resolution,
     variant: String,
     installed: InstalledPackage,
+    installed_driver: Option<InstalledPackage>,
     model_dir: PathBuf,
     catalog_mode: bool,
     blobs: BlobStore,
@@ -97,6 +109,15 @@ impl Service {
             .resolve(&definition.manifest.source)
             .await
             .map_err(map_source_error)?;
+        let driver = prepared
+            .resolution
+            .driver_package
+            .as_ref()
+            .map(|manifest| PullPlanDriver {
+                name: manifest.name.clone(),
+                version: manifest.version.to_string(),
+                installed: prepared.driver_installed.is_some(),
+            });
         Ok(PullPlanResponse {
             model: name.to_string(),
             revision: plan.revision.clone(),
@@ -116,6 +137,7 @@ impl Service {
                 package: prepared.resolution.engine_package.name.clone(),
                 package_version: prepared.resolution.engine_package.version.to_string(),
                 installed: prepared.installed.is_some(),
+                driver,
             },
         })
     }
@@ -137,6 +159,7 @@ impl Service {
                 "engine `{engine_name}` is not installed; run `mc engine install {engine_name}`"
             ))
         })?;
+        let installed_driver = prepared.driver_installed;
         let plan = self
             .client
             .resolve(&definition.manifest.source)
@@ -157,6 +180,7 @@ impl Service {
             resolution: prepared.resolution,
             variant: prepared.variant,
             installed,
+            installed_driver,
             model_dir: self.store().models_dir().join(name),
             catalog_mode: mode == DefinitionMode::Catalog,
             blobs,
@@ -230,18 +254,18 @@ impl Service {
         let engine = catalog
             .engines
             .iter()
-            .find(|engine| engine.name == engine_name)
+            .find(|engine| engine.definition.name == engine_name)
             .ok_or_else(|| {
                 AppError::Conflict(format!("engine definition `{engine_name}` not found"))
             })?;
         let packages = resolver_packages(catalog);
         let request = ResolveRequest::from(&definition.manifest.engine);
-        let resolution = resolve(engine, &request, &packages)
+        let resolution = resolve(&engine.definition, &request, &packages)
             .map_err(|error| AppError::Conflict(error.to_string()))?;
-        check_no_driver(&resolution, engine_name)?;
-        let variant = engine_variant(&resolution)?;
-        let installed = mc_sources::packages::find_installed(
+        let variant = engine_variant(engine_name, &resolution)?;
+        let installed = mc_sources::packages::find_installed_kind(
             self.store().packages_dir(),
+            PackageKind::Engine,
             &resolution.engine_package.name,
             &resolution.engine_package.version,
         )
@@ -253,10 +277,32 @@ impl Service {
                 "engine `{engine_name}` is not installed; run `mc engine install {engine_name}`"
             )));
         }
+        let driver_installed = match &resolution.driver_package {
+            Some(manifest) => {
+                let installed = mc_sources::packages::find_installed_kind(
+                    self.store().packages_dir(),
+                    PackageKind::Driver,
+                    &manifest.name,
+                    &manifest.version,
+                )
+                .map_err(|error| AppError::Internal(error.to_string()))?;
+                let installed =
+                    installed.filter(|package| driver_package_matches(package, manifest));
+                if require_installed && installed.is_none() {
+                    return Err(AppError::Conflict(format!(
+                        "driver `{}` is not installed; run `mc driver install {}`",
+                        manifest.name, manifest.name
+                    )));
+                }
+                installed
+            }
+            None => None,
+        };
         Ok(PreparedPull {
             resolution,
             variant,
             installed,
+            driver_installed,
         })
     }
 }
@@ -282,6 +328,7 @@ async fn run_pull(task: PullTask) {
         resolution,
         variant,
         installed,
+        installed_driver,
         model_dir,
         catalog_mode,
         blobs,
@@ -355,7 +402,14 @@ async fn run_pull(task: PullTask) {
                 version: resolution.engine_package.version.clone(),
                 digest: installed.digest.clone(),
             },
-            driver: None,
+            driver: match (&resolution.driver_package, &installed_driver) {
+                (Some(manifest), Some(package)) => Some(LockedPackage {
+                    name: manifest.name.clone(),
+                    version: manifest.version.clone(),
+                    digest: package.digest.clone(),
+                }),
+                _ => None,
+            },
         },
     };
     let issues = lock.validate();
@@ -401,7 +455,7 @@ async fn run_pull(task: PullTask) {
         send_error_line(&sender, &format!("failed to write model lock: {error}")).await;
         return;
     }
-    let complete = serde_json::json!({
+    let mut complete = serde_json::json!({
         "event": "complete",
         "model": name.as_str(),
         "engine": manifest.engine.name.as_str(),
@@ -410,6 +464,17 @@ async fn run_pull(task: PullTask) {
         "package": resolution.engine_package.name.as_str(),
         "package_version": resolution.engine_package.version.to_string(),
     });
+    if let Some(driver) = &resolution.driver_package
+        && let Some(object) = complete.as_object_mut()
+    {
+        object.insert(
+            "driver".to_string(),
+            serde_json::json!({
+                "name": driver.name.as_str(),
+                "version": driver.version.to_string(),
+            }),
+        );
+    }
     match serde_json::to_string(&complete) {
         Ok(line) => {
             let _ = sender.send(line).await;

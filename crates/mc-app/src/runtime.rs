@@ -1,7 +1,12 @@
+use std::path::Path;
+
 use mc_core::config::parse_toml;
+use mc_core::engine::{ConfigTemplate, EngineDefinition, Protocol};
 use mc_core::model::ModelManifest;
-use mc_runtime::{LoadRequest, RuntimeError};
+use mc_core::package::{PackageKind, Wrap};
+use mc_runtime::{ChatResponse, DriverLoadRequest, LoadRequest, RuntimeError, TemplateSource};
 use mc_store::BlobStore;
+use semver::VersionReq;
 use serde::Serialize;
 
 use crate::catalog::Catalog;
@@ -9,8 +14,26 @@ use crate::models::load_lock;
 use crate::{AppError, Service, is_valid_identifier};
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DriverLoadResponse {
+    pub name: String,
+    pub version: String,
+    pub pid: u32,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ModelLoadResponse {
     pub model: String,
+    pub pid: u32,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<DriverLoadResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessDriverSummary {
+    pub name: String,
+    pub version: String,
     pub pid: u32,
     pub port: u16,
 }
@@ -25,6 +48,8 @@ pub struct ProcessSummary {
     pub variant: String,
     pub package: String,
     pub package_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<ProcessDriverSummary>,
 }
 
 impl Service {
@@ -34,15 +59,32 @@ impl Service {
 
     pub async fn load_model(&self, name: &str) -> Result<ModelLoadResponse, AppError> {
         let request = self.build_load_request(name).await?;
+        let lock_path = self.store().models_dir().join(name).join("model.lock.json");
+        let lock = load_lock(&lock_path, name)?;
         let info = self
             .runtime
             .load(request)
             .await
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        let driver = match (lock.engine.driver, info.driver) {
+            (Some(locked_driver), Some(process_driver)) => Some(DriverLoadResponse {
+                name: locked_driver.name,
+                version: locked_driver.version.to_string(),
+                pid: process_driver.pid,
+                port: process_driver.port,
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(AppError::Internal(format!(
+                    "driver process state for model `{name}` is inconsistent"
+                )));
+            }
+        };
         Ok(ModelLoadResponse {
             model: name.to_string(),
             pid: info.pid,
             port: info.port,
+            driver,
         })
     }
 
@@ -73,6 +115,15 @@ impl Service {
             let Ok(lock) = load_lock(&lock_path, &process.model) else {
                 continue;
             };
+            let driver = match (lock.engine.driver, process.driver) {
+                (Some(locked_driver), Some(process_driver)) => Some(ProcessDriverSummary {
+                    name: locked_driver.name,
+                    version: locked_driver.version.to_string(),
+                    pid: process_driver.pid,
+                    port: process_driver.port,
+                }),
+                _ => None,
+            };
             summaries.push(ProcessSummary {
                 name: process.model,
                 pid: process.pid,
@@ -82,6 +133,7 @@ impl Service {
                 variant: lock.engine.variant,
                 package: lock.engine.package.name,
                 package_version: lock.engine.package.version.to_string(),
+                driver,
             });
         }
         summaries.sort_by(|left, right| left.name.cmp(&right.name));
@@ -92,7 +144,7 @@ impl Service {
         &self,
         name: &str,
         body: serde_json::Value,
-    ) -> Result<reqwest::Response, AppError> {
+    ) -> Result<ChatResponse, AppError> {
         self.ensure_loaded(name).await?;
         match self.runtime.chat(name, &body).await {
             Ok(response) => Ok(response),
@@ -146,16 +198,56 @@ impl Service {
         })?;
         let catalog = Catalog::build(self).await;
         let engine_name = lock.engine.engine.clone();
-        let engine = catalog
+        let catalog_engine = catalog
             .engines
             .iter()
-            .find(|engine| engine.name == engine_name)
+            .find(|engine| engine.definition.name == engine_name)
             .cloned()
             .ok_or_else(|| {
                 AppError::Conflict(format!("engine definition `{engine_name}` not found"))
             })?;
-        let installed = mc_sources::packages::find_installed(
+        let registry_root = catalog_engine.registry_root;
+        let engine = catalog_engine.definition;
+        if engine.protocol != Protocol::OpenaiHttp {
+            return Err(AppError::Conflict(format!(
+                "engine `{engine_name}` uses an unsupported protocol; only openai-http is supported"
+            )));
+        }
+        let engine_driver = engine.driver.as_ref();
+        let lock_driver = lock.engine.driver.as_ref();
+        match (engine_driver, lock_driver) {
+            (Some(_), None) => {
+                return Err(AppError::Conflict(format!(
+                    "engine `{engine_name}` requires a driver; run `mc pull {name}`"
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(AppError::Conflict(format!(
+                    "model `{name}` lock has a driver but engine `{engine_name}` does not require one; run `mc pull {name}`"
+                )));
+            }
+            _ => {}
+        }
+        if let (Some(requirement), Some(locked_driver)) = (engine_driver, lock_driver) {
+            if requirement.name != locked_driver.name {
+                return Err(AppError::Conflict(format!(
+                    "driver `{}` in the model lock does not match engine `{engine_name}` requirement `{}`; run `mc pull {name}`",
+                    locked_driver.name, requirement.name
+                )));
+            }
+            if let Some(literal) = requirement.version.as_deref() {
+                let requirement_version = parse_version_requirement(literal)?;
+                if !requirement_version.matches(&locked_driver.version) {
+                    return Err(AppError::Conflict(format!(
+                        "driver `{}` version {} does not satisfy engine `{engine_name}` requirement `{literal}`; run `mc pull {name}`",
+                        locked_driver.name, locked_driver.version
+                    )));
+                }
+            }
+        }
+        let installed = mc_sources::packages::find_installed_kind(
             self.store().packages_dir(),
+            PackageKind::Engine,
             &lock.engine.package.name,
             &lock.engine.package.version,
         )
@@ -214,6 +306,85 @@ impl Service {
             )));
         }
         let model_primary = blobs.path_for(digest);
+        let driver_request = if let (Some(_), Some(locked_driver)) = (engine_driver, lock_driver) {
+            let driver_name = locked_driver.name.as_str();
+            let driver_package = mc_sources::packages::find_installed_kind(
+                self.store().packages_dir(),
+                PackageKind::Driver,
+                &locked_driver.name,
+                &locked_driver.version,
+            )
+            .map_err(|error| AppError::Internal(error.to_string()))?;
+            let driver_package = match driver_package {
+                Some(package) if package.digest == locked_driver.digest => package,
+                Some(_) => {
+                    return Err(AppError::Conflict(format!(
+                        "installed driver package `{driver_name}` does not match the model lock; run `mc driver install {driver_name}`"
+                    )));
+                }
+                None => {
+                    return Err(AppError::Conflict(format!(
+                        "driver `{driver_name}` is not installed; run `mc driver install {driver_name}`"
+                    )));
+                }
+            };
+            let wraps_engine = driver_package.wraps.iter().any(|wrap| {
+                wrap.engine == engine_name
+                    && wrap_accepts(&engine, wrap, &lock.engine.engine_version)
+            });
+            if !wraps_engine {
+                return Err(AppError::Conflict(format!(
+                    "driver `{driver_name}` does not wrap engine `{engine_name}` {}; run `mc driver install {driver_name}`",
+                    lock.engine.engine_version
+                )));
+            }
+            if driver_package.protocol != Some(Protocol::OpenaiHttp) {
+                return Err(AppError::Conflict(format!(
+                    "driver `{driver_name}` uses an unsupported protocol; only openai-http is supported"
+                )));
+            }
+            let entrypoint = driver_package.entrypoint_path().map_err(|error| {
+                AppError::Conflict(format!(
+                    "driver `{driver_name}` is not runnable: {error}; run `mc driver install {driver_name}`"
+                ))
+            })?;
+            let template_target = driver_package.template_target.clone();
+            let template = match driver_package.read_template() {
+                Ok(Some(content)) => {
+                    let target = template_target.ok_or_else(|| {
+                        AppError::Conflict(format!(
+                            "driver `{driver_name}` config template is not readable: missing target"
+                        ))
+                    })?;
+                    Some(TemplateSource { target, content })
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    return Err(AppError::Conflict(format!(
+                        "driver `{driver_name}` config template is not readable: {error}"
+                    )));
+                }
+            };
+            Some(DriverLoadRequest {
+                name: locked_driver.name.clone(),
+                entrypoint,
+                args: driver_package.args.clone(),
+                ready_path: driver_package.lifecycle.ready_path.clone(),
+                ready_timeout_secs: driver_package.lifecycle.ready_timeout_secs,
+                shutdown_grace_secs: driver_package.lifecycle.shutdown_grace_secs,
+                template,
+            })
+        } else {
+            None
+        };
+        let engine_template = match &engine.template {
+            Some(template) => Some(read_engine_template(
+                &registry_root,
+                &engine_name,
+                template,
+            )?),
+            None => None,
+        };
         Ok(LoadRequest {
             model: name.to_string(),
             engine,
@@ -221,7 +392,11 @@ impl Service {
             engine_bin,
             model_primary,
             logs_dir: self.store().logs_dir().to_path_buf(),
+            run_dir: self.store().run_dir().to_path_buf(),
             port: None,
+            engine_port: None,
+            engine_template,
+            driver: driver_request,
         })
     }
 }
@@ -229,9 +404,59 @@ impl Service {
 fn map_chat_error(error: RuntimeError) -> AppError {
     let message = error.to_string();
     match error {
+        RuntimeError::Busy { .. } => AppError::Busy(message),
         RuntimeError::Upstream { .. } => AppError::Upstream(message),
         _ => AppError::Unavailable(message),
     }
+}
+
+fn parse_version_requirement(literal: &str) -> Result<VersionReq, AppError> {
+    VersionReq::parse(literal).map_err(|error| {
+        AppError::Conflict(format!("invalid version requirement `{literal}`: {error}"))
+    })
+}
+
+fn wrap_accepts(engine: &EngineDefinition, wrap: &Wrap, engine_version: &str) -> bool {
+    let Ok(version) = engine.version_scheme.parse_version(engine_version) else {
+        return false;
+    };
+    let Ok(requirement) = engine.version_scheme.parse_requirement(&wrap.version) else {
+        return false;
+    };
+    requirement.matches(&version)
+}
+
+fn read_engine_template(
+    registry_root: &Path,
+    engine_name: &str,
+    template: &ConfigTemplate,
+) -> Result<TemplateSource, AppError> {
+    let message = |detail: String| {
+        AppError::Conflict(format!(
+            "engine `{engine_name}` config template `{}` is not readable: {detail}",
+            template.file
+        ))
+    };
+    let directory = registry_root.join("engines").join(engine_name);
+    let directory_canonical =
+        std::fs::canonicalize(&directory).map_err(|error| message(error.to_string()))?;
+    let source = directory.join(&template.file);
+    let source_canonical =
+        std::fs::canonicalize(&source).map_err(|error| message(error.to_string()))?;
+    if !source_canonical.starts_with(&directory_canonical) {
+        return Err(message("template escapes the engine directory".to_string()));
+    }
+    let metadata =
+        std::fs::metadata(&source_canonical).map_err(|error| message(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(message("template is not a regular file".to_string()));
+    }
+    let content =
+        std::fs::read_to_string(&source_canonical).map_err(|error| message(error.to_string()))?;
+    Ok(TemplateSource {
+        target: template.target.clone(),
+        content,
+    })
 }
 
 fn is_sha256_hex(value: &str) -> bool {

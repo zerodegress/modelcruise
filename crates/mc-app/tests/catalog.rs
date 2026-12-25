@@ -5,7 +5,8 @@ use std::os::unix::fs::PermissionsExt;
 
 use common::*;
 use mc_app::{AppError, DefinitionMode, Service, ServiceOptions, SourceEntry};
-use mc_core::package::Provide;
+use mc_core::engine::DriverLifecycle;
+use mc_core::package::{PackageKind, Provide};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -357,6 +358,10 @@ async fn engine_install_with_local_tar_gz_and_errors() {
     );
 
     write_engine(&registry, "wrapped", &wrapped_engine_toml());
+    build_tar_gz(
+        &registry.join("artifacts").join("wrapped.tar.gz"),
+        &[("bin/llama-server", engine_script, 0o755)],
+    );
     write_package(
         &registry,
         "engine",
@@ -407,6 +412,12 @@ async fn engine_install_with_local_tar_gz_and_errors() {
         first.package.entrypoint.as_deref(),
         Some("bin/llama-server")
     );
+    assert_eq!(first.package.kind, PackageKind::Engine);
+    assert!(first.package.protocol.is_none());
+    assert!(first.package.wraps.is_empty());
+    assert!(first.package.args.is_empty());
+    assert_eq!(first.package.lifecycle, DriverLifecycle::default());
+    assert!(first.package.template_target.is_none());
     assert_eq!(first.package.digest, format!("sha256:{artifact_sha}"));
 
     let entrypoint = first.package.entrypoint_path().unwrap();
@@ -425,11 +436,21 @@ async fn engine_install_with_local_tar_gz_and_errors() {
         record,
         json!({
             "schema": 1,
+            "kind": "engine",
             "name": "llama-cpp-cpu",
             "version": "0.1.0",
             "variant": "cpu",
             "provides": [{"engine": "llama.cpp", "version": "b5140"}],
+            "protocol": null,
+            "wraps": [],
             "entrypoint": "bin/llama-server",
+            "args": [],
+            "lifecycle": {
+                "ready_path": null,
+                "ready_timeout_secs": null,
+                "shutdown_grace_secs": null,
+            },
+            "template_target": null,
             "digest": format!("sha256:{artifact_sha}"),
         })
     );
@@ -474,12 +495,15 @@ async fn engine_install_with_local_tar_gz_and_errors() {
             .await,
         Err(AppError::Conflict(_))
     ));
-    let driver_error = service
-        .install_engine("wrapped", None, None)
-        .await
-        .unwrap_err();
-    assert!(matches!(&driver_error, AppError::Conflict(_)));
-    assert!(driver_error.to_string().contains("driver"));
+    let wrapped = service.install_engine("wrapped", None, None).await.unwrap();
+    assert_eq!(wrapped.engine, "wrapped");
+    assert_eq!(wrapped.engine_version, "b100");
+    assert!(!wrapped.already_installed);
+    assert_eq!(wrapped.package.name, "wrapped-pkg");
+    assert_eq!(wrapped.package.kind, PackageKind::Engine);
+    let wrapped_detail = service.engine_detail("wrapped").await.unwrap();
+    assert_eq!(wrapped_detail.installed.len(), 1);
+    assert_eq!(wrapped_detail.installed[0].name, "wrapped-pkg");
     assert!(matches!(
         service.install_engine("bad.engine", None, None).await,
         Err(AppError::Internal(_))

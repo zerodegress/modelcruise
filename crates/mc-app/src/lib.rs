@@ -16,18 +16,24 @@ pub use mc_core::engine::EngineDefinition;
 pub use mc_core::lock::ModelLock;
 pub use mc_core::model::ModelManifest;
 pub use mc_core::sources_config::SourceEntry;
+pub use mc_runtime::ChatResponse;
 pub use mc_sources::packages::InstalledPackage;
 pub use mc_sources::sources::SourceSummary;
 
+pub use crate::engines::DriverDetailResponse;
+pub use crate::engines::DriverInstallResponse;
 pub use crate::engines::EngineDetailResponse;
 pub use crate::engines::EngineInstallResponse;
 pub use crate::models::ModelDetail;
 pub use crate::models::ModelSummary;
 pub use crate::pull::DefinitionMode;
+pub use crate::pull::PullPlanDriver;
 pub use crate::pull::PullPlanEngine;
 pub use crate::pull::PullPlanFile;
 pub use crate::pull::PullPlanResponse;
+pub use crate::runtime::DriverLoadResponse;
 pub use crate::runtime::ModelLoadResponse;
+pub use crate::runtime::ProcessDriverSummary;
 pub use crate::runtime::ProcessSummary;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -40,6 +46,8 @@ pub enum AppError {
     Conflict(String),
     #[error("{0}")]
     Upstream(String),
+    #[error("{0}")]
+    Busy(String),
     #[error("{0}")]
     Unavailable(String),
     #[error("{0}")]
