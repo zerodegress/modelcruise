@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::path::PathBuf;
 
 use mc_core::config::parse_toml;
@@ -13,8 +14,14 @@ use mc_core::model::ResourcesConfig;
 use mc_core::model::Task;
 use mc_engines::CommandInput;
 use mc_engines::CommandSpec;
+use mc_engines::DriverCommandInput;
+use mc_engines::DriverTemplateContext;
 use mc_engines::EngineError;
+use mc_engines::TemplateContext;
+use mc_engines::TemplateSource;
 use mc_engines::build_command;
+use mc_engines::build_driver_command;
+use mc_engines::render_template;
 use toml::Value;
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -54,12 +61,21 @@ fn fixture_engine(
             .collect(),
         lifecycle: LifecycleConfig::default(),
         resources: ResourcesConfig::default(),
+        template: None,
     }
 }
 
 fn run_command(
     engine: &EngineDefinition,
     config: &BTreeMap<String, Value>,
+) -> Result<CommandSpec, EngineError> {
+    run_command_with_config_path(engine, config, None)
+}
+
+fn run_command_with_config_path(
+    engine: &EngineDefinition,
+    config: &BTreeMap<String, Value>,
+    config_path: Option<&Path>,
 ) -> Result<CommandSpec, EngineError> {
     let engine_bin = PathBuf::from("/opt/engines/llama.cpp/server");
     let model_primary = PathBuf::from("/srv/models/example/model.gguf");
@@ -71,7 +87,59 @@ fn run_command(
         model_name: "example-model",
         host: "127.0.0.1",
         port: 8080,
+        config_path,
     })
+}
+
+fn run_driver_command(
+    entrypoint: &str,
+    args: &[&str],
+    config_path: Option<&Path>,
+) -> Result<CommandSpec, EngineError> {
+    let entrypoint_path = PathBuf::from(entrypoint);
+    let args: Vec<String> = args.iter().map(|item| item.to_string()).collect();
+    let model_primary = PathBuf::from("/srv/models/example/model.gguf");
+    build_driver_command(&DriverCommandInput {
+        entrypoint: &entrypoint_path,
+        args: &args,
+        engine_host: "127.0.0.1",
+        engine_port: 9000,
+        host: "127.0.0.1",
+        port: 8080,
+        model_name: "example-model",
+        model_primary: &model_primary,
+        config_path,
+    })
+}
+
+fn template_context<'a>(
+    model_name: &'a str,
+    config: &'a BTreeMap<String, Value>,
+    driver: Option<DriverTemplateContext<'a>>,
+) -> TemplateContext<'a> {
+    TemplateContext {
+        model_name,
+        model_primary: Path::new("/srv/models/example/model.gguf"),
+        engine_name: "llama.cpp",
+        engine_host: "127.0.0.1",
+        engine_port: 9000,
+        driver,
+        config,
+    }
+}
+
+fn template_source(target: &str, content: &str) -> TemplateSource {
+    TemplateSource {
+        target: target.to_string(),
+        content: content.to_string(),
+    }
+}
+
+fn template_error(result: Result<String, EngineError>) -> EngineError {
+    match result {
+        Err(error @ EngineError::Template { .. }) => error,
+        other => panic!("expected template error, got {other:?}"),
+    }
 }
 
 fn param_error(result: Result<CommandSpec, EngineError>) -> (String, String, String) {
@@ -694,4 +762,292 @@ fn empty_params_keep_command_and_args_order() {
     let (_, name, message) = param_error(run_command(&engine, &config("anything = 1")));
     assert_eq!(name, "anything");
     assert_eq!(message, "unknown parameter");
+}
+
+#[test]
+fn config_placeholder_renders_only_with_config_path() {
+    let engine = fixture_engine(
+        &["{engine.bin}", "--config", "{config}", "--flag={config}"],
+        &[],
+        Vec::new(),
+    );
+    let config_path = PathBuf::from("/run/example/engine/config.yaml");
+    let command =
+        run_command_with_config_path(&engine, &BTreeMap::new(), Some(config_path.as_path()))
+            .unwrap();
+    assert_eq!(command.program, "/opt/engines/llama.cpp/server");
+    assert_eq!(
+        command.args,
+        strings(&[
+            "--config",
+            "/run/example/engine/config.yaml",
+            "--flag=/run/example/engine/config.yaml",
+        ])
+    );
+    let error = run_command(&engine, &BTreeMap::new()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "unknown placeholder `{config}` in command"
+    );
+    match error {
+        EngineError::UnknownPlaceholder { placeholder } => assert_eq!(placeholder, "{config}"),
+        other => panic!("expected unknown placeholder error, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_placeholder_display_is_command_neutral() {
+    let engine = fixture_engine(&["{engine.bin}", "{bogus}"], &[], Vec::new());
+    let error = run_command(&engine, &BTreeMap::new()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "unknown placeholder `{bogus}` in command"
+    );
+}
+
+#[test]
+fn driver_command_renders_all_placeholders_in_args() {
+    let config_path = PathBuf::from("/run/example/driver/driver.yaml");
+    let command = run_driver_command(
+        "/opt/drivers/example-driver/bin",
+        &[
+            "--host",
+            "{host}",
+            "--port",
+            "{port}",
+            "--engine",
+            "{engine.host}:{engine.port}",
+            "--model",
+            "{model.name}",
+            "--weights",
+            "{model.primary}",
+            "--config",
+            "{config}",
+            "--repeat",
+            "{port}/{engine.port}",
+        ],
+        Some(config_path.as_path()),
+    )
+    .unwrap();
+    assert_eq!(command.program, "/opt/drivers/example-driver/bin");
+    assert_eq!(
+        command.args,
+        strings(&[
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8080",
+            "--engine",
+            "127.0.0.1:9000",
+            "--model",
+            "example-model",
+            "--weights",
+            "/srv/models/example/model.gguf",
+            "--config",
+            "/run/example/driver/driver.yaml",
+            "--repeat",
+            "8080/9000",
+        ])
+    );
+}
+
+#[test]
+fn driver_entrypoint_is_not_rendered() {
+    let command = run_driver_command(
+        "/opt/drivers/{port}/bin",
+        &["{port}", "{engine.port}"],
+        None,
+    )
+    .unwrap();
+    assert_eq!(command.program, "/opt/drivers/{port}/bin");
+    assert_eq!(command.args, strings(&["8080", "9000"]));
+}
+
+#[test]
+fn driver_unknown_placeholders_are_rejected() {
+    let cases = [
+        (&["{engine.bin}"][..], "{engine.bin}"),
+        (&["{bogus}"][..], "{bogus}"),
+        (&["{config}"][..], "{config}"),
+        (
+            &["--first", "{missing.token}", "{bogus}"][..],
+            "{missing.token}",
+        ),
+    ];
+    for (args, expected) in cases {
+        let error = run_driver_command("/opt/drivers/example-driver/bin", args, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("unknown placeholder `{expected}` in command")
+        );
+        match error {
+            EngineError::UnknownPlaceholder { placeholder } => assert_eq!(placeholder, expected),
+            other => panic!("expected unknown placeholder error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn driver_literal_braces_are_preserved() {
+    let command = run_driver_command(
+        "/opt/drivers/example-driver/bin",
+        &[
+            "{Host}",
+            "{}",
+            "{a-b}",
+            "{a b}",
+            "{9}",
+            "{port",
+            "{host}:{Port}",
+            "{port}:{engine.port}",
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        command.args,
+        strings(&[
+            "{Host}",
+            "{}",
+            "{a-b}",
+            "{a b}",
+            "{9}",
+            "{port",
+            "127.0.0.1:{Port}",
+            "8080:9000",
+        ])
+    );
+}
+
+#[test]
+fn template_renders_model_engine_driver_and_config() {
+    let config = config(
+        "ctx = 2048\nalias = \"example-alias\"\nstop = [\"a\", \"b\"]\n[nested]\nkey = \"value\"\n",
+    );
+    let context = template_context(
+        "example-model",
+        &config,
+        Some(DriverTemplateContext {
+            name: "example-driver",
+            host: "127.0.0.1",
+            port: 8080,
+        }),
+    );
+    let template = template_source(
+        "config.yaml",
+        "model={{ model.name }} primary={{ model.primary }} engine={{ engine.name }}@{{ engine.host }}:{{ engine.port }} driver={{ driver.name }}@{{ driver.host }}:{{ driver.port }} ctx={{ config.ctx }} alias={{ config.alias }} stop={{ config.stop | join(\",\") }} nested={{ config.nested.key }}",
+    );
+    let rendered = render_template(&template, &context).unwrap();
+    assert_eq!(
+        rendered,
+        "model=example-model primary=/srv/models/example/model.gguf engine=llama.cpp@127.0.0.1:9000 driver=example-driver@127.0.0.1:8080 ctx=2048 alias=example-alias stop=a,b nested=value"
+    );
+}
+
+#[test]
+fn template_omits_driver_key_when_absent() {
+    let config = BTreeMap::new();
+    let context = template_context("example-model", &config, None);
+    let conditional = template_source(
+        "conditional.txt",
+        "{% if driver is defined %}driver={{ driver.name }}{% else %}no-driver{% endif %}",
+    );
+    assert_eq!(
+        render_template(&conditional, &context).unwrap(),
+        "no-driver"
+    );
+    let missing_driver = template_source("missing.txt", "{{ driver.name }}");
+    let error = template_error(render_template(&missing_driver, &context));
+    match error {
+        EngineError::Template { message } => {
+            assert!(
+                message.contains("undefined"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected template error, got {other:?}"),
+    }
+}
+
+#[test]
+fn template_strict_undefined_variables_fail() {
+    let config = BTreeMap::new();
+    let context = template_context("example-model", &config, None);
+    let template = template_source("strict.txt", "value={{ missing_variable }}");
+    let error = template_error(render_template(&template, &context));
+    let display = error.to_string();
+    assert!(
+        display.starts_with("failed to render config template: "),
+        "unexpected message: {display}"
+    );
+    assert!(
+        display.contains("undefined value"),
+        "unexpected message: {display}"
+    );
+    match error {
+        EngineError::Template { message } => {
+            assert!(
+                message.contains("undefined value"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected template error, got {other:?}"),
+    }
+}
+
+#[test]
+fn template_syntax_errors_fail() {
+    let config = BTreeMap::new();
+    let context = template_context("example-model", &config, None);
+    let template = template_source("broken.txt", "{% if %}");
+    let error = template_error(render_template(&template, &context));
+    let display = error.to_string();
+    assert!(
+        display.starts_with("failed to render config template: "),
+        "unexpected message: {display}"
+    );
+    assert!(
+        display.contains("syntax error"),
+        "unexpected message: {display}"
+    );
+}
+
+#[test]
+fn template_autoescape_is_disabled() {
+    let config = config("html = \"<b>&</b>\"\n");
+    let context = template_context("<tag>", &config, None);
+    let template = template_source("raw.txt", "<tag>{{ model.name }}</tag>|{{ config.html }}");
+    assert_eq!(
+        render_template(&template, &context).unwrap(),
+        "<tag><tag></tag>|<b>&</b>"
+    );
+}
+
+#[test]
+fn template_target_does_not_change_output() {
+    let config = BTreeMap::new();
+    let context = template_context("example-model", &config, None);
+    let first = template_source("first.txt", "name={{ model.name }}");
+    let second = template_source("second-z.yaml", "name={{ model.name }}");
+    assert_eq!(
+        render_template(&first, &context).unwrap(),
+        "name=example-model"
+    );
+    assert_eq!(
+        render_template(&second, &context).unwrap(),
+        "name=example-model"
+    );
+}
+
+#[test]
+fn template_includes_have_no_loader() {
+    let config = BTreeMap::new();
+    let context = template_context("example-model", &config, None);
+    let template = template_source("include.txt", "{% include \"partial.txt\" %}");
+    let error = template_error(render_template(&template, &context));
+    assert!(
+        error
+            .to_string()
+            .starts_with("failed to render config template: ")
+    );
 }

@@ -21,11 +21,24 @@ pub struct CommandInput<'a> {
     pub model_name: &'a str,
     pub host: &'a str,
     pub port: u16,
+    pub config_path: Option<&'a Path>,
+}
+
+pub struct DriverCommandInput<'a> {
+    pub entrypoint: &'a Path,
+    pub args: &'a [String],
+    pub engine_host: &'a str,
+    pub engine_port: u16,
+    pub host: &'a str,
+    pub port: u16,
+    pub model_name: &'a str,
+    pub model_primary: &'a Path,
+    pub config_path: Option<&'a Path>,
 }
 
 #[derive(Debug, Error)]
 pub enum EngineError {
-    #[error("unknown placeholder `{placeholder}` in engine command")]
+    #[error("unknown placeholder `{placeholder}` in command")]
     UnknownPlaceholder { placeholder: String },
     #[error("engine `{engine}` parameter `{name}` is invalid: {message}")]
     Param {
@@ -33,6 +46,12 @@ pub enum EngineError {
         name: String,
         message: String,
     },
+    #[error("failed to render config template: {message}")]
+    Template { message: String },
+}
+
+trait TokenSource {
+    fn resolve(&self, token: &str) -> Option<&str>;
 }
 
 struct RenderValues {
@@ -41,6 +60,7 @@ struct RenderValues {
     model_name: String,
     host: String,
     port: String,
+    config: Option<String>,
 }
 
 impl RenderValues {
@@ -51,9 +71,12 @@ impl RenderValues {
             model_name: input.model_name.to_string(),
             host: input.host.to_string(),
             port: input.port.to_string(),
+            config: input.config_path.map(|path| path.display().to_string()),
         }
     }
+}
 
+impl TokenSource for RenderValues {
     fn resolve(&self, token: &str) -> Option<&str> {
         match token {
             "engine.bin" => Some(&self.engine_bin),
@@ -61,12 +84,52 @@ impl RenderValues {
             "model.name" => Some(&self.model_name),
             "host" => Some(&self.host),
             "port" => Some(&self.port),
+            "config" => self.config.as_deref(),
             _ => None,
         }
     }
 }
 
-fn render(input: &str, values: &RenderValues) -> Result<String, EngineError> {
+struct DriverRenderValues {
+    host: String,
+    port: String,
+    engine_host: String,
+    engine_port: String,
+    model_name: String,
+    model_primary: String,
+    config: Option<String>,
+}
+
+impl DriverRenderValues {
+    fn new(input: &DriverCommandInput<'_>) -> Self {
+        Self {
+            host: input.host.to_string(),
+            port: input.port.to_string(),
+            engine_host: input.engine_host.to_string(),
+            engine_port: input.engine_port.to_string(),
+            model_name: input.model_name.to_string(),
+            model_primary: input.model_primary.display().to_string(),
+            config: input.config_path.map(|path| path.display().to_string()),
+        }
+    }
+}
+
+impl TokenSource for DriverRenderValues {
+    fn resolve(&self, token: &str) -> Option<&str> {
+        match token {
+            "host" => Some(&self.host),
+            "port" => Some(&self.port),
+            "engine.host" => Some(&self.engine_host),
+            "engine.port" => Some(&self.engine_port),
+            "model.name" => Some(&self.model_name),
+            "model.primary" => Some(&self.model_primary),
+            "config" => self.config.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+fn render<T: TokenSource>(input: &str, values: &T) -> Result<String, EngineError> {
     let mut output = String::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
@@ -264,6 +327,18 @@ pub fn build_command(input: &CommandInput<'_>) -> Result<CommandSpec, EngineErro
     Ok(CommandSpec { program, args })
 }
 
+pub fn build_driver_command(input: &DriverCommandInput<'_>) -> Result<CommandSpec, EngineError> {
+    let values = DriverRenderValues::new(input);
+    let mut args = Vec::with_capacity(input.args.len());
+    for item in input.args {
+        args.push(render(item, &values)?);
+    }
+    Ok(CommandSpec {
+        program: input.entrypoint.display().to_string(),
+        args,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::EngineError;
@@ -277,6 +352,7 @@ mod tests {
             model_name: "example-model".to_string(),
             host: "127.0.0.1".to_string(),
             port: "8080".to_string(),
+            config: None,
         }
     }
 
@@ -294,6 +370,20 @@ mod tests {
         assert_eq!(
             render(input, &values).unwrap(),
             "/opt/engines/llama.cpp/server|-m/srv/models/example/model.gguf|example-model@127.0.0.1:8080|8080"
+        );
+    }
+
+    #[test]
+    fn render_config_placeholder_requires_a_config_path() {
+        let mut values = values();
+        assert_eq!(
+            unknown_placeholder(render("--config={config}", &values)),
+            "{config}"
+        );
+        values.config = Some("/run/example/engine/config.yaml".to_string());
+        assert_eq!(
+            render("--config={config}", &values).unwrap(),
+            "--config=/run/example/engine/config.yaml"
         );
     }
 
