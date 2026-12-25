@@ -1,6 +1,8 @@
 use mc_core::config::ConfigError;
 use mc_core::config::ValidationIssue;
 use mc_core::config::parse_toml;
+use mc_core::engine::ConfigTemplate;
+use mc_core::engine::DriverLifecycle;
 use mc_core::engine::Protocol;
 use mc_core::package::PackageKind;
 use mc_core::package::PackageManifest;
@@ -134,6 +136,9 @@ fn valid_engine_package_fixture_parses() {
     assert_eq!(package.source.server, None);
     assert_eq!(package.source.url, None);
     assert_eq!(package.source.path, None);
+    assert!(package.args.is_empty());
+    assert_eq!(package.lifecycle, DriverLifecycle::default());
+    assert_eq!(package.template, None);
 }
 
 #[test]
@@ -168,6 +173,9 @@ fn valid_driver_package_fixture_parses() {
     assert!(package.source.sha256.is_some());
     assert_eq!(package.source.url, None);
     assert_eq!(package.source.path, None);
+    assert!(package.args.is_empty());
+    assert_eq!(package.lifecycle, DriverLifecycle::default());
+    assert_eq!(package.template, None);
 }
 
 #[test]
@@ -487,4 +495,100 @@ fn package_source_rejects_unknown_kind() {
     let body = "kind = \"sftp\"\npath = \"packages/example.tar.gz\"\n";
     let message = expect_parse_error(engine_package_with_source(body));
     assert!(message.contains("sftp"), "unexpected message: {message}");
+}
+
+#[test]
+fn driver_package_accepts_args_lifecycle_and_template() {
+    let fields = "args = [\"--config\", \"{engine.config}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 30\nshutdown_grace_secs = 5\n\n[template]\nfile = \"templates/driver.j2\"\ntarget = \"driver.toml\"\n";
+    let package = driver_package(fields).unwrap();
+    assert_eq!(package.args.len(), 2);
+    assert_eq!(package.args[0], "--config");
+    assert_eq!(package.args[1], "{engine.config}");
+    assert_eq!(package.lifecycle.ready_path.as_deref(), Some("/health"));
+    assert_eq!(package.lifecycle.ready_timeout_secs, Some(30));
+    assert_eq!(package.lifecycle.shutdown_grace_secs, Some(5));
+    assert_eq!(
+        package.template,
+        Some(ConfigTemplate {
+            file: "templates/driver.j2".to_string(),
+            target: "driver.toml".to_string(),
+        })
+    );
+}
+
+#[test]
+fn driver_args_must_not_be_blank() {
+    let issues = expect_issues(driver_package("args = [\"--ok\", \"  \", \"\"]"));
+    assert_eq!(issues.len(), 2);
+    assert_issue(&issues, "args[1]", "blank");
+    assert_issue(&issues, "args[2]", "blank");
+}
+
+#[test]
+fn driver_lifecycle_is_validated() {
+    let tables = "\n[lifecycle]\nready_path = \"  \"\n";
+    let issues = expect_issues(driver_package(tables));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "lifecycle.ready_path", "blank");
+    let tables = "\n[lifecycle]\nready_timeout_secs = 0\nshutdown_grace_secs = 0\n";
+    let issues = expect_issues(driver_package(tables));
+    assert_eq!(issues.len(), 2);
+    assert_issue(&issues, "lifecycle.ready_timeout_secs", "greater than 0");
+    assert_issue(&issues, "lifecycle.shutdown_grace_secs", "greater than 0");
+    let message = expect_parse_error(driver_package("\n[lifecycle]\nbogus = 1\n"));
+    assert!(message.contains("bogus"), "unexpected message: {message}");
+}
+
+#[test]
+fn driver_template_is_validated() {
+    let tables = "\n[template]\nfile = \"../bad.j2\"\ntarget = \"Bad Target\"\n";
+    let issues = expect_issues(driver_package(tables));
+    assert_eq!(issues.len(), 2);
+    assert_issue(&issues, "template.file", "segment");
+    assert_issue(&issues, "template.target", "identifier");
+    let message = expect_parse_error(driver_package(
+        "\n[template]\nfile = \"templates/driver.j2\"\n",
+    ));
+    assert!(message.contains("target"), "unexpected message: {message}");
+    let message = expect_parse_error(driver_package(
+        "\n[template]\nfile = \"templates/driver.j2\"\ntarget = \"driver.toml\"\nbogus = 1\n",
+    ));
+    assert!(message.contains("bogus"), "unexpected message: {message}");
+}
+
+#[test]
+fn engine_package_rejects_driver_only_fields() {
+    let issues = expect_issues(engine_package("args = [\"--foo\"]"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "args", "not allowed for engine packages");
+    for tables in [
+        "\n[lifecycle]\nready_path = \"/health\"\n",
+        "\n[lifecycle]\nready_timeout_secs = 30\n",
+        "\n[lifecycle]\nshutdown_grace_secs = 5\n",
+    ] {
+        let issues = expect_issues(engine_package(tables));
+        assert_eq!(issues.len(), 1, "tables: {tables}");
+        assert_issue(&issues, "lifecycle", "not allowed for engine packages");
+    }
+    let tables = "\n[template]\nfile = \"templates/driver.j2\"\ntarget = \"driver.toml\"\n";
+    let issues = expect_issues(engine_package(tables));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "template", "not allowed for engine packages");
+}
+
+#[test]
+fn package_manifest_serialization_handles_new_fields() {
+    let plain = parse_toml::<PackageManifest>(VALID_DRIVER_PACKAGE).unwrap();
+    let value = serde_json::to_value(&plain).unwrap();
+    assert!(value.get("template").is_none());
+    assert_eq!(value["args"], serde_json::json!([]));
+    assert_eq!(value["lifecycle"]["ready_path"], serde_json::Value::Null);
+
+    let fields = "args = [\"--config\"]\n\n[lifecycle]\nready_path = \"/health\"\n\n[template]\nfile = \"templates/driver.j2\"\ntarget = \"driver.toml\"\n";
+    let package = driver_package(fields).unwrap();
+    let value = serde_json::to_value(&package).unwrap();
+    assert_eq!(value["template"]["file"], "templates/driver.j2");
+    assert_eq!(value["template"]["target"], "driver.toml");
+    assert_eq!(value["lifecycle"]["ready_path"], "/health");
+    assert_eq!(value["args"], serde_json::json!(["--config"]));
 }

@@ -1,6 +1,8 @@
 use mc_core::config::ConfigError;
 use mc_core::config::ValidationIssue;
 use mc_core::config::parse_toml;
+use mc_core::engine::ConfigTemplate;
+use mc_core::engine::DriverLifecycle;
 use mc_core::engine::EngineDefinition;
 use mc_core::engine::ParamType;
 use mc_core::engine::Protocol;
@@ -61,14 +63,14 @@ fn engine_with_param(spec: &str) -> Result<EngineDefinition, ConfigError> {
     engine_with_tables(&tables)
 }
 
-fn expect_issues(result: Result<EngineDefinition, ConfigError>) -> Vec<ValidationIssue> {
+fn expect_issues<T: std::fmt::Debug>(result: Result<T, ConfigError>) -> Vec<ValidationIssue> {
     match result {
         Err(ConfigError::Validation(issues)) => issues,
         other => panic!("expected validation error, got {other:?}"),
     }
 }
 
-fn expect_parse_error(result: Result<EngineDefinition, ConfigError>) -> String {
+fn expect_parse_error<T: std::fmt::Debug>(result: Result<T, ConfigError>) -> String {
     match result {
         Err(ConfigError::Parse(error)) => error.to_string(),
         other => panic!("expected parse error, got {other:?}"),
@@ -123,6 +125,7 @@ fn valid_engine_fixture_parses() {
     assert_eq!(engine.lifecycle.max_in_flight, Some(1));
     assert_eq!(engine.resources.min_vram.as_deref(), Some("4GiB"));
     assert_eq!(engine.resources.gpu, None);
+    assert_eq!(engine.template, None);
 }
 
 #[test]
@@ -144,6 +147,7 @@ fn minimal_engine_uses_defaults() {
     assert_eq!(engine.lifecycle.max_in_flight, None);
     assert_eq!(engine.resources.gpu, None);
     assert_eq!(engine.resources.min_vram, None);
+    assert_eq!(engine.template, None);
 }
 
 #[test]
@@ -191,7 +195,7 @@ fn engine_rejects_unknown_fields_in_every_table() {
     let input = "schema = 1\nname = \"example\"\ntasks = [\"chat\"]\nprotocol = \"cli\"\n\n[exec]\ncommand = [\"bin\"]\nbogus = 1\n";
     let message = expect_parse_error(parse_toml::<EngineDefinition>(input));
     assert!(message.contains("bogus"), "unexpected message: {message}");
-    for section in ["driver", "lifecycle", "resources"] {
+    for section in ["driver", "lifecycle", "resources", "template"] {
         let tables = format!("\n[{section}]\nbogus = 1\n");
         let message = expect_parse_error(engine_with_tables(&tables));
         assert!(message.contains("bogus"), "unexpected message: {message}");
@@ -410,4 +414,149 @@ fn engine_resources_min_vram_is_validated() {
     let issues = expect_issues(engine_with_tables("\n[resources]\nmin_vram = \"  \"\n"));
     assert_eq!(issues.len(), 1);
     assert_issue(&issues, "resources.min_vram", "blank");
+}
+
+#[test]
+fn config_template_accepts_valid_paths_and_targets() {
+    let cases = [
+        ("a/b.j2", "driver.toml"),
+        ("template.j2", "config_1.yaml"),
+        ("templates/chat/config.j2", "valid-name_1"),
+    ];
+    for (file, target) in cases {
+        let input = format!("file = \"{file}\"\ntarget = \"{target}\"\n");
+        let template = parse_toml::<ConfigTemplate>(&input).unwrap();
+        assert_eq!(template.file, file);
+        assert_eq!(template.target, target);
+    }
+}
+
+#[test]
+fn config_template_rejects_invalid_file_paths() {
+    let cases = [
+        ("file = \"\"\ntarget = \"ok.toml\"\n", "empty"),
+        ("file = \"   \"\ntarget = \"ok.toml\"\n", "empty"),
+        ("file = \"../x\"\ntarget = \"ok.toml\"\n", "segment"),
+        ("file = \"./x\"\ntarget = \"ok.toml\"\n", "segment"),
+        ("file = \"a/./b\"\ntarget = \"ok.toml\"\n", "segment"),
+        ("file = \"a/../b\"\ntarget = \"ok.toml\"\n", "segment"),
+        ("file = \"/x\"\ntarget = \"ok.toml\"\n", "relative"),
+        ("file = \"a//b\"\ntarget = \"ok.toml\"\n", "segment"),
+        ("file = \"a/\"\ntarget = \"ok.toml\"\n", "segment"),
+        ("file = \"a/..\"\ntarget = \"ok.toml\"\n", "segment"),
+        ("file = \"C:/x\"\ntarget = \"ok.toml\"\n", "drive"),
+        ("file = \"c:x\"\ntarget = \"ok.toml\"\n", "drive"),
+        (
+            r#"file = 'a\b'
+target = "ok.toml"
+"#,
+            "backslash",
+        ),
+        (
+            r#"file = "a\u0000b"
+target = "ok.toml"
+"#,
+            "NUL",
+        ),
+    ];
+    for (case, needle) in cases {
+        let issues = expect_issues(parse_toml::<ConfigTemplate>(case));
+        assert_eq!(issues.len(), 1, "case: {case}");
+        assert_issue(&issues, "file", needle);
+    }
+}
+
+#[test]
+fn config_template_rejects_invalid_targets() {
+    for target in ["", "../x", "a/b", "Driver.toml", "has space", "-leading"] {
+        let input = format!("file = \"a/b.j2\"\ntarget = \"{target}\"\n");
+        let issues = expect_issues(parse_toml::<ConfigTemplate>(&input));
+        assert_eq!(issues.len(), 1, "target: {target}");
+        assert_issue(&issues, "target", "identifier");
+    }
+}
+
+#[test]
+fn config_template_roundtrips_and_rejects_unknown_fields() {
+    let input = "file = \"templates/chat.j2\"\ntarget = \"driver.toml\"\n";
+    let template = parse_toml::<ConfigTemplate>(input).unwrap();
+    let encoded = toml::to_string(&template).unwrap();
+    let decoded = parse_toml::<ConfigTemplate>(&encoded).unwrap();
+    assert_eq!(decoded, template);
+    let message = expect_parse_error(parse_toml::<ConfigTemplate>(
+        "file = \"a.j2\"\ntarget = \"ok.toml\"\nbogus = 1\n",
+    ));
+    assert!(message.contains("bogus"), "unexpected message: {message}");
+    let message = expect_parse_error(parse_toml::<ConfigTemplate>("file = \"a.j2\"\n"));
+    assert!(message.contains("target"), "unexpected message: {message}");
+}
+
+#[test]
+fn driver_lifecycle_values_are_validated() {
+    let input = "ready_path = \"/health\"\nready_timeout_secs = 30\nshutdown_grace_secs = 5\n";
+    let lifecycle = parse_toml::<DriverLifecycle>(input).unwrap();
+    assert_eq!(lifecycle.ready_path.as_deref(), Some("/health"));
+    assert_eq!(lifecycle.ready_timeout_secs, Some(30));
+    assert_eq!(lifecycle.shutdown_grace_secs, Some(5));
+    let default = parse_toml::<DriverLifecycle>("").unwrap();
+    assert_eq!(default, DriverLifecycle::default());
+    let issues = expect_issues(parse_toml::<DriverLifecycle>("ready_path = \"  \"\n"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "ready_path", "blank");
+    let issues = expect_issues(parse_toml::<DriverLifecycle>(
+        "ready_timeout_secs = 0\nshutdown_grace_secs = 0\n",
+    ));
+    assert_eq!(issues.len(), 2);
+    assert_issue(&issues, "ready_timeout_secs", "greater than 0");
+    assert_issue(&issues, "shutdown_grace_secs", "greater than 0");
+    let message = expect_parse_error(parse_toml::<DriverLifecycle>("bogus = 1\n"));
+    assert!(message.contains("bogus"), "unexpected message: {message}");
+}
+
+#[test]
+fn engine_template_parses_and_validates() {
+    let tables = "\n[template]\nfile = \"templates/chat.j2\"\ntarget = \"driver.toml\"\n";
+    let engine = engine_with_tables(tables).unwrap();
+    assert_eq!(
+        engine.template,
+        Some(ConfigTemplate {
+            file: "templates/chat.j2".to_string(),
+            target: "driver.toml".to_string(),
+        })
+    );
+    let issues = expect_issues(engine_with_tables(
+        "\n[template]\nfile = \"../bad.j2\"\ntarget = \"Bad Target\"\n",
+    ));
+    assert_eq!(issues.len(), 2);
+    assert_issue(&issues, "template.file", "segment");
+    assert_issue(&issues, "template.target", "identifier");
+    let message = expect_parse_error(engine_with_tables("\n[template]\nfile = \"a.j2\"\n"));
+    assert!(message.contains("target"), "unexpected message: {message}");
+}
+
+#[test]
+fn engine_template_serialization_roundtrips_and_omits_none() {
+    let with_template = engine_with_tables(
+        "\n[template]\nfile = \"templates/chat.j2\"\ntarget = \"driver.toml\"\n",
+    )
+    .unwrap();
+    let encoded = toml::to_string(&with_template).unwrap();
+    assert!(
+        encoded.contains("template"),
+        "unexpected encoding: {encoded}"
+    );
+    let decoded = parse_toml::<EngineDefinition>(&encoded).unwrap();
+    assert_eq!(decoded, with_template);
+
+    let without_template = engine_with_tables("").unwrap();
+    assert_eq!(without_template.template, None);
+    let encoded = toml::to_string(&without_template).unwrap();
+    assert!(
+        !encoded.contains("template"),
+        "unexpected encoding: {encoded}"
+    );
+    let decoded = parse_toml::<EngineDefinition>(&encoded).unwrap();
+    assert_eq!(decoded, without_template);
+    let value = serde_json::to_value(&without_template).unwrap();
+    assert!(value.get("template").is_none());
 }

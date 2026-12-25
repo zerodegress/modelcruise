@@ -12,6 +12,8 @@ use crate::config::push_optional_identifier;
 use crate::config::push_optional_non_blank;
 use crate::config::push_schema;
 use crate::config::push_sha256;
+use crate::engine::ConfigTemplate;
+use crate::engine::DriverLifecycle;
 use crate::engine::Protocol;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -246,6 +248,12 @@ pub struct PackageManifest {
     #[serde(default)]
     pub wraps: Vec<Wrap>,
     #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub lifecycle: DriverLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<ConfigTemplate>,
+    #[serde(default)]
     pub requires: Requires,
     pub source: PackageSource,
 }
@@ -256,6 +264,13 @@ impl Validate for PackageManifest {
         push_schema(self.schema, &mut issues);
         push_identifier("name", &self.name, &mut issues);
         push_optional_non_blank("entrypoint", &self.entrypoint, &mut issues);
+        for (index, item) in self.args.iter().enumerate() {
+            let path = format!("args[{index}]");
+            push_non_blank(&path, item, &mut issues);
+        }
+        if let Some(template) = &self.template {
+            push_nested(&mut issues, "template", template.validate());
+        }
         let mut seen_provides = HashSet::new();
         for (index, provide) in self.provides.iter().enumerate() {
             let prefix = format!("provides[{index}]");
@@ -278,6 +293,18 @@ impl Validate for PackageManifest {
         }
         match self.kind {
             PackageKind::Engine => {
+                if !self.args.is_empty() {
+                    let message = "is not allowed for engine packages";
+                    issues.push(ValidationIssue::new("args", message));
+                }
+                if self.lifecycle != DriverLifecycle::default() {
+                    let message = "is not allowed for engine packages";
+                    issues.push(ValidationIssue::new("lifecycle", message));
+                }
+                if self.template.is_some() {
+                    let message = "is not allowed for engine packages";
+                    issues.push(ValidationIssue::new("template", message));
+                }
                 push_optional_identifier("variant", &self.variant, &mut issues);
                 if self.variant.is_none() {
                     let message = "is required for engine packages";
@@ -297,6 +324,7 @@ impl Validate for PackageManifest {
                 }
             }
             PackageKind::Driver => {
+                push_nested(&mut issues, "lifecycle", self.lifecycle.validate());
                 if self.protocol.is_none() {
                     let message = "is required for driver packages";
                     issues.push(ValidationIssue::new("protocol", message));

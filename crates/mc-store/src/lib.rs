@@ -43,6 +43,7 @@ pub struct Store {
     definitions: PathBuf,
     jobs: PathBuf,
     logs: PathBuf,
+    run: PathBuf,
 }
 
 impl Store {
@@ -59,6 +60,7 @@ impl Store {
         let definitions = root.join("definitions");
         let jobs = root.join("jobs");
         let logs = root.join("logs");
+        let run = root.join("run");
         for directory in [
             &sources,
             &models,
@@ -67,6 +69,7 @@ impl Store {
             &definitions,
             &jobs,
             &logs,
+            &run,
         ] {
             create_dir(directory)?;
         }
@@ -79,6 +82,7 @@ impl Store {
             definitions,
             jobs,
             logs,
+            run,
         })
     }
 
@@ -112,6 +116,10 @@ impl Store {
 
     pub fn logs_dir(&self) -> &Path {
         &self.logs
+    }
+
+    pub fn run_dir(&self) -> &Path {
+        &self.run
     }
 }
 

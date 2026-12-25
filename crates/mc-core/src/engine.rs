@@ -88,6 +88,78 @@ impl Validate for ExecConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigTemplate {
+    pub file: String,
+    pub target: String,
+}
+
+fn has_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn validate_template_file(file: &str, issues: &mut Vec<ValidationIssue>) {
+    if file.trim().is_empty() {
+        issues.push(ValidationIssue::new("file", "must not be empty"));
+        return;
+    }
+    if file.contains('\0') || file.contains('\\') {
+        let message = "must not contain NUL or backslash characters";
+        issues.push(ValidationIssue::new("file", message));
+        return;
+    }
+    if file.starts_with('/') || has_windows_drive_prefix(file) {
+        let message = "must be a relative path without a drive prefix";
+        issues.push(ValidationIssue::new("file", message));
+        return;
+    }
+    if !file
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    {
+        let message = "must contain only non-empty path segments other than `.` and `..`";
+        issues.push(ValidationIssue::new("file", message));
+    }
+}
+
+impl Validate for ConfigTemplate {
+    fn validate(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        validate_template_file(&self.file, &mut issues);
+        push_identifier("target", &self.target, &mut issues);
+        issues
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverLifecycle {
+    #[serde(default)]
+    pub ready_path: Option<String>,
+    #[serde(default)]
+    pub ready_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub shutdown_grace_secs: Option<u64>,
+}
+
+impl Validate for DriverLifecycle {
+    fn validate(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_optional_non_blank("ready_path", &self.ready_path, &mut issues);
+        if self.ready_timeout_secs == Some(0) {
+            let message = "must be greater than 0";
+            issues.push(ValidationIssue::new("ready_timeout_secs", message));
+        }
+        if self.shutdown_grace_secs == Some(0) {
+            let message = "must be greater than 0";
+            issues.push(ValidationIssue::new("shutdown_grace_secs", message));
+        }
+        issues
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ParamType {
@@ -250,6 +322,8 @@ pub struct EngineDefinition {
     pub lifecycle: LifecycleConfig,
     #[serde(default)]
     pub resources: ResourcesConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<ConfigTemplate>,
 }
 
 impl Validate for EngineDefinition {
@@ -281,6 +355,9 @@ impl Validate for EngineDefinition {
         }
         push_nested(&mut issues, "lifecycle", self.lifecycle.validate());
         push_nested(&mut issues, "resources", self.resources.validate());
+        if let Some(template) = &self.template {
+            push_nested(&mut issues, "template", template.validate());
+        }
         issues
     }
 }

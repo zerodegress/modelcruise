@@ -13,6 +13,7 @@ fn assert_layout(root: &Path) {
         "definitions",
         "jobs",
         "logs",
+        "run",
     ] {
         let path = root.join(name);
         assert!(path.is_dir(), "missing directory {}", path.display());
@@ -34,6 +35,7 @@ fn open_creates_root_and_subdirectories() {
     assert_eq!(store.definitions_dir(), root.join("definitions").as_path());
     assert_eq!(store.jobs_dir(), root.join("jobs").as_path());
     assert_eq!(store.logs_dir(), root.join("logs").as_path());
+    assert_eq!(store.run_dir(), root.join("run").as_path());
     for directory in [
         store.sources_dir(),
         store.models_dir(),
@@ -42,6 +44,7 @@ fn open_creates_root_and_subdirectories() {
         store.definitions_dir(),
         store.jobs_dir(),
         store.logs_dir(),
+        store.run_dir(),
     ] {
         assert!(directory.is_dir());
     }
