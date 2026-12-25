@@ -8,10 +8,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use mc_app::{
-    AppError, DefinitionMode, InstalledPackage, ModelSummary, Service, SourceEntry, SourceSummary,
-    is_valid_identifier,
+    AppError, DefinitionMode, InstalledPackage, ModelSummary, ProcessSummary, Service, SourceEntry,
+    SourceSummary, is_valid_identifier,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,10 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/api/v1/engines/{name}/install", post(install_engine))
         .route("/api/v1/models", get(list_models).post(create_model))
         .route("/api/v1/models/pull", post(pull_model))
+        .route("/api/v1/models/{name}/load", post(load_model))
+        .route("/api/v1/models/{name}/unload", post(unload_model))
+        .route("/api/v1/ps", get(ps))
+        .route("/v1/chat/completions", post(chat_completions))
         .route(
             "/api/v1/models/{name}",
             get(show_model).delete(delete_model),
@@ -58,7 +62,34 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     service: Arc<Service>,
 ) -> std::io::Result<()> {
-    axum::serve(listener, router(service)).await
+    let result = axum::serve(listener, router(service.clone()))
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    service.shutdown().await;
+    result
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                let _ = signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +109,7 @@ impl IntoResponse for ApiError {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            AppError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = serde_json::json!({ "error": self.0.to_string() });
@@ -170,6 +202,16 @@ struct ModelsResponse {
 #[derive(Debug, Serialize)]
 struct NameResponse {
     name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PsResponse {
+    models: Vec<ProcessSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct UnloadedResponse {
+    unloaded: String,
 }
 
 async fn list_sources(State(state): State<AppState>) -> Result<Response, ApiError> {
@@ -291,6 +333,70 @@ async fn delete_model(
     let name = identifier_param(path, "model")?;
     let removed = state.service.delete_model(&name)?;
     json_response(StatusCode::OK, &RemovedResponse { removed })
+}
+
+async fn load_model(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let name = identifier_param(path, "model")?;
+    let loaded = state.service.load_model(&name).await?;
+    json_response(StatusCode::OK, &loaded)
+}
+
+async fn unload_model(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let name = identifier_param(path, "model")?;
+    state.service.unload_model(&name).await?;
+    json_response(StatusCode::OK, &UnloadedResponse { unloaded: name })
+}
+
+async fn ps(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let models = state.service.ps().await;
+    json_response(StatusCode::OK, &PsResponse { models })
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let parsed: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|error| ApiError(AppError::Invalid(format!("invalid request body: {error}"))))?;
+    let object = parsed.as_object().ok_or_else(|| {
+        ApiError(AppError::Invalid(
+            "request body must be a JSON object".to_string(),
+        ))
+    })?;
+    let model = object
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError(AppError::Invalid(
+                "request body must include a non-empty string `model`".to_string(),
+            ))
+        })?
+        .to_string();
+    let upstream = state.service.chat(&model, parsed).await?;
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let content_type = upstream
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| HeaderValue::from_str(value).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    let stream = upstream
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())));
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from_stream(stream))
+        .map_err(|error| ApiError(AppError::Internal(error.to_string())))
 }
 
 #[derive(Debug, Deserialize)]
