@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use mc_core::config::parse_toml;
 use mc_core::engine::EngineDefinition;
 use mc_core::model::EngineRef;
@@ -585,6 +587,7 @@ fn request_converts_from_engine_ref() {
         name: "llama.cpp".to_string(),
         version: Some(">=b4500, <b6000".to_string()),
         variant: Some("cpu".to_string()),
+        config: BTreeMap::new(),
     };
     let request = ResolveRequest::from(&engine_ref);
     assert_eq!(request.engine, "llama.cpp");

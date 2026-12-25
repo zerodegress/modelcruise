@@ -29,8 +29,7 @@ name = "llama.cpp"
 version = ">=b4500, <b6000"
 
 [source]
-kind = "huggingface"
-repo = "example/qwen-demo"
+uri = "hf://example/qwen-demo"
 revision = "main"
 include = ["qwen-demo-q4.gguf"]
 

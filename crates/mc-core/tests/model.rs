@@ -3,8 +3,8 @@ use mc_core::config::ValidationIssue;
 use mc_core::config::parse_toml;
 use mc_core::model::GpuRequirement;
 use mc_core::model::ModelManifest;
-use mc_core::model::ModelSourceKind;
 use mc_core::model::Task;
+use toml::Value;
 
 const VALID_MODEL: &str = r#"
 schema = 1
@@ -17,9 +17,12 @@ aliases = ["qwen"]
 name = "llama.cpp"
 version = ">=b4500, <b6000"
 
+[engine.config]
+ctx_size = 4096
+n_gpu_layers = 0
+
 [source]
-kind = "huggingface"
-repo = "Example/model-gguf"
+uri = "hf://Example/model-gguf"
 revision = "main"
 include = ["model-q4_k_m.gguf"]
 
@@ -39,28 +42,28 @@ min_vram = "4GiB"
 
 fn alias_model(aliases: &str) -> Result<ModelManifest, ConfigError> {
     let input = format!(
-        "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\naliases = {aliases}\n\n[engine]\nname = \"example-engine\"\n\n[source]\nkind = \"local\"\npath = \"weights/model.gguf\"\n"
+        "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\naliases = {aliases}\n\n[engine]\nname = \"example-engine\"\n\n[source]\nuri = \"file:///models/example.gguf\"\n"
     );
     parse_toml(&input)
 }
 
 fn model_with_extra(extra: &str) -> Result<ModelManifest, ConfigError> {
     let input = format!(
-        "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"example-engine\"\n\n[source]\nkind = \"local\"\npath = \"weights/model.gguf\"\n{extra}"
+        "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"example-engine\"\n\n[source]\nuri = \"file:///models/example.gguf\"\n{extra}"
     );
     parse_toml(&input)
 }
 
 fn model_with_tasks(tasks: &str) -> Result<ModelManifest, ConfigError> {
     let input = format!(
-        "schema = 1\nname = \"example-model\"\ntasks = {tasks}\n\n[engine]\nname = \"example-engine\"\n\n[source]\nkind = \"local\"\npath = \"weights/model.gguf\"\n"
+        "schema = 1\nname = \"example-model\"\ntasks = {tasks}\n\n[engine]\nname = \"example-engine\"\n\n[source]\nuri = \"file:///models/example.gguf\"\n"
     );
     parse_toml(&input)
 }
 
 fn model_with_top(extra: &str) -> Result<ModelManifest, ConfigError> {
     let input = format!(
-        "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n{extra}\n[engine]\nname = \"example-engine\"\n\n[source]\nkind = \"local\"\npath = \"weights/model.gguf\"\n"
+        "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n{extra}\n[engine]\nname = \"example-engine\"\n\n[source]\nuri = \"file:///models/example.gguf\"\n"
     );
     parse_toml(&input)
 }
@@ -111,12 +114,21 @@ fn valid_model_fixture_parses() {
     assert_eq!(model.engine.name, "llama.cpp");
     assert_eq!(model.engine.version.as_deref(), Some(">=b4500, <b6000"));
     assert_eq!(model.engine.variant, None);
-    assert_eq!(model.source.kind, ModelSourceKind::Huggingface);
-    assert_eq!(model.source.repo.as_deref(), Some("Example/model-gguf"));
+    assert_eq!(model.engine.config.len(), 2);
+    assert_eq!(
+        model.engine.config.get("ctx_size"),
+        Some(&Value::Integer(4096))
+    );
+    assert_eq!(
+        model.engine.config.get("n_gpu_layers"),
+        Some(&Value::Integer(0))
+    );
+    assert_eq!(model.source.uri, "hf://Example/model-gguf");
     assert_eq!(model.source.revision.as_deref(), Some("main"));
     assert_eq!(model.source.include.len(), 1);
     assert_eq!(model.source.include[0], "model-q4_k_m.gguf");
     assert!(model.source.exclude.is_empty());
+    assert_eq!(model.source.sha256, None);
     let temperature = model.defaults.temperature.unwrap();
     assert!((temperature - 0.7).abs() < 1e-9);
     let top_p = model.defaults.top_p.unwrap();
@@ -138,13 +150,19 @@ fn valid_model_fixture_parses() {
 #[test]
 fn minimal_model_uses_defaults() {
     let model = parse_toml::<ModelManifest>(
-        "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"example-engine\"\n\n[source]\nkind = \"local\"\npath = \"weights/model.gguf\"\n",
+        "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"example-engine\"\n\n[source]\nuri = \"file:///models/example.gguf\"\n",
     )
     .unwrap();
     assert_eq!(model.description, None);
     assert!(model.aliases.is_empty());
     assert_eq!(model.engine.version, None);
     assert_eq!(model.engine.variant, None);
+    assert!(model.engine.config.is_empty());
+    assert_eq!(model.source.uri, "file:///models/example.gguf");
+    assert_eq!(model.source.revision, None);
+    assert!(model.source.include.is_empty());
+    assert!(model.source.exclude.is_empty());
+    assert_eq!(model.source.sha256, None);
     assert_eq!(model.defaults.temperature, None);
     assert_eq!(model.defaults.top_p, None);
     assert_eq!(model.defaults.top_k, None);
@@ -159,7 +177,7 @@ fn minimal_model_uses_defaults() {
 
 #[test]
 fn model_schema_must_be_one() {
-    let input = "schema = 2\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"example-engine\"\n\n[source]\nkind = \"local\"\npath = \"weights/model.gguf\"\n";
+    let input = "schema = 2\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"example-engine\"\n\n[source]\nuri = \"file:///models/example.gguf\"\n";
     let issues = expect_issues(parse_toml::<ModelManifest>(input));
     assert_eq!(issues.len(), 1);
     assert_issue(&issues, "schema", "must be 1");
@@ -213,12 +231,90 @@ fn model_aliases_are_validated() {
 
 #[test]
 fn model_engine_reference_is_validated() {
-    let input = "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"Bad Name\"\nversion = \"  \"\nvariant = \"Bad!\"\n\n[source]\nkind = \"local\"\npath = \"weights/model.gguf\"\n";
+    let input = "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"Bad Name\"\nversion = \"  \"\nvariant = \"Bad!\"\n\n[source]\nuri = \"file:///models/example.gguf\"\n";
     let issues = expect_issues(parse_toml::<ModelManifest>(input));
     assert_eq!(issues.len(), 3);
     assert_issue(&issues, "engine.name", "identifier");
     assert_issue(&issues, "engine.version", "blank");
     assert_issue(&issues, "engine.variant", "identifier");
+}
+
+#[test]
+fn engine_config_table_is_preserved() {
+    let input = r#"
+schema = 1
+name = "example-model"
+tasks = ["chat"]
+
+[engine]
+name = "example-engine"
+
+[engine.config]
+ctx_size = 4096
+n_gpu_layers = 0
+threads = "auto"
+flags = ["--fast", "--quiet"]
+enabled = true
+extra = { nested = 1 }
+
+[source]
+uri = "file:///models/example.gguf"
+"#;
+    let model = parse_toml::<ModelManifest>(input).unwrap();
+    let config = &model.engine.config;
+    assert_eq!(config.len(), 6);
+    assert_eq!(config.get("ctx_size"), Some(&Value::Integer(4096)));
+    assert_eq!(config.get("n_gpu_layers"), Some(&Value::Integer(0)));
+    assert_eq!(
+        config.get("threads"),
+        Some(&Value::String("auto".to_string()))
+    );
+    assert_eq!(
+        config.get("flags"),
+        Some(&Value::Array(vec![
+            Value::String("--fast".to_string()),
+            Value::String("--quiet".to_string()),
+        ]))
+    );
+    assert_eq!(config.get("enabled"), Some(&Value::Boolean(true)));
+    assert!(matches!(config.get("extra"), Some(Value::Table(_))));
+}
+
+#[test]
+fn engine_config_defaults_to_empty() {
+    let input = "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"example-engine\"\nversion = \">=1.0.0\"\nvariant = \"cpu\"\n\n[source]\nuri = \"file:///models/example.gguf\"\n";
+    let model = parse_toml::<ModelManifest>(input).unwrap();
+    assert!(model.engine.config.is_empty());
+    assert_eq!(model.engine.name, "example-engine");
+    assert_eq!(model.engine.version.as_deref(), Some(">=1.0.0"));
+    assert_eq!(model.engine.variant.as_deref(), Some("cpu"));
+}
+
+#[test]
+fn engine_config_rejects_invalid_keys() {
+    let input = r#"
+schema = 1
+name = "example-model"
+tasks = ["chat"]
+
+[engine]
+name = "example-engine"
+
+[engine.config]
+"Uppercase" = 1
+"has space" = 2
+"-leading" = 3
+valid_key = 4
+"valid.key-1" = 5
+
+[source]
+uri = "file:///models/example.gguf"
+"#;
+    let issues = expect_issues(parse_toml::<ModelManifest>(input));
+    assert_eq!(issues.len(), 3);
+    assert_issue(&issues, "engine.config.Uppercase", "identifier");
+    assert_issue(&issues, "engine.config.has space", "identifier");
+    assert_issue(&issues, "engine.config.-leading", "identifier");
 }
 
 #[test]
@@ -232,7 +328,7 @@ fn model_description_must_not_be_blank() {
 fn model_rejects_unknown_fields_in_every_table() {
     let message = expect_parse_error(model_with_top("bogus = 1"));
     assert!(message.contains("bogus"), "unexpected message: {message}");
-    let engine = "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"example-engine\"\nbogus = 1\n\n[source]\nkind = \"local\"\npath = \"weights/model.gguf\"\n";
+    let engine = "schema = 1\nname = \"example-model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"example-engine\"\nbogus = 1\n\n[source]\nuri = \"file:///models/example.gguf\"\n";
     let message = expect_parse_error(parse_toml::<ModelManifest>(engine));
     assert!(message.contains("bogus"), "unexpected message: {message}");
     for section in ["defaults", "prompt", "resources"] {
@@ -354,118 +450,231 @@ fn resources_validation() {
 }
 
 #[test]
-fn model_source_huggingface_and_modelscope_rules() {
-    let model = source_result("kind = \"huggingface\"\nrepo = \"Example/model-gguf\"\n").unwrap();
-    assert_eq!(model.source.kind, ModelSourceKind::Huggingface);
-    assert_eq!(model.source.revision, None);
-    assert!(model.source.include.is_empty());
-    let body = "kind = \"huggingface\"\nrepo = \"Example/model-gguf\"\nrevision = \"main\"\nendpoint = \"https://example.com\"\ninclude = [\"a.gguf\"]\nexclude = [\"b.gguf\"]\n";
-    let model = source_result(body).unwrap();
-    assert_eq!(
-        model.source.endpoint.as_deref(),
-        Some("https://example.com")
-    );
-    assert_eq!(model.source.exclude.len(), 1);
-    let body = "kind = \"modelscope\"\nrepo = \"Example/model\"\nrevision = \"main\"\n";
-    let model = source_result(body).unwrap();
-    assert_eq!(model.source.kind, ModelSourceKind::Modelscope);
-}
-
-#[test]
-fn model_source_huggingface_rejects_missing_or_invalid_fields() {
-    let issues = expect_issues(source_result("kind = \"huggingface\"\n"));
-    assert_eq!(issues.len(), 1);
-    assert_issue(&issues, "source.repo", "required");
-    let issues = expect_issues(source_result("kind = \"huggingface\"\nrepo = \"   \"\n"));
-    assert_issue(&issues, "source.repo", "blank");
-    let body = "kind = \"huggingface\"\nrepo = \"Example/model-gguf\"\nrevision = \"\"\nendpoint = \" \"\ninclude = [\"\"]\nexclude = [\"  \"]\n";
-    let issues = expect_issues(source_result(body));
-    assert_issue(&issues, "source.revision", "blank");
-    assert_issue(&issues, "source.endpoint", "blank");
-    assert_issue(&issues, "source.include[0]", "blank");
-    assert_issue(&issues, "source.exclude[0]", "blank");
-    let body = "kind = \"huggingface\"\nrepo = \"Example/model-gguf\"\npath = \"weights/model.gguf\"\nurl = \"https://example.com/model.gguf\"\nsha256 = \"abc\"\n";
-    let issues = expect_issues(source_result(body));
-    assert_issue(&issues, "source.path", "not allowed");
-    assert_issue(&issues, "source.url", "not allowed");
-    assert_issue(&issues, "source.sha256", "not allowed");
-}
-
-#[test]
-fn model_source_local_rules() {
-    let model = source_result("kind = \"local\"\npath = \"weights/model.gguf\"\n").unwrap();
-    assert_eq!(model.source.kind, ModelSourceKind::Local);
-    assert_eq!(model.source.path.as_deref(), Some("weights/model.gguf"));
-    let issues = expect_issues(source_result("kind = \"local\"\n"));
-    assert_eq!(issues.len(), 1);
-    assert_issue(&issues, "source.path", "required");
-    let issues = expect_issues(source_result("kind = \"local\"\npath = \"  \"\n"));
-    assert_issue(&issues, "source.path", "blank");
-    let body = "kind = \"local\"\npath = \"weights/model.gguf\"\nrepo = \"Example/model\"\nrevision = \"main\"\nendpoint = \"https://example.com\"\ninclude = [\"a.gguf\"]\nexclude = [\"b.gguf\"]\nurl = \"https://example.com/model.gguf\"\nsha256 = \"abc\"\n";
-    let issues = expect_issues(source_result(body));
-    for path in [
-        "source.repo",
-        "source.revision",
-        "source.endpoint",
-        "source.include",
-        "source.exclude",
-        "source.url",
-        "source.sha256",
-    ] {
-        assert_issue(&issues, path, "not allowed");
-    }
-}
-
-#[test]
-fn model_source_url_rules() {
-    let lower = "0".repeat(64);
-    let mixed = "aB".repeat(32);
-    for sha in [&lower, &mixed] {
+fn model_source_hf_and_ms_accept_uri_and_modifiers() {
+    for uri in ["hf://Example/model-gguf", "ms://Example/model"] {
         let body = format!(
-            "kind = \"url\"\nurl = \"https://example.com/model.gguf\"\nsha256 = \"{sha}\"\n"
+            "uri = \"{uri}\"\nrevision = \"main\"\ninclude = [\"model-q4_k_m.gguf\"]\nexclude = [\"*.bin\"]\n"
         );
         let model = source_result(&body).unwrap();
-        assert_eq!(model.source.kind, ModelSourceKind::Url);
-        assert_eq!(model.source.sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(model.source.uri, uri);
+        assert_eq!(model.source.revision.as_deref(), Some("main"));
+        assert_eq!(model.source.include.len(), 1);
+        assert_eq!(model.source.include[0], "model-q4_k_m.gguf");
+        assert_eq!(model.source.exclude.len(), 1);
+        assert_eq!(model.source.exclude[0], "*.bin");
+        assert_eq!(model.source.sha256, None);
     }
-    let model =
-        source_result("kind = \"url\"\nurl = \"https://example.com/model.gguf\"\n").unwrap();
-    assert_eq!(model.source.sha256, None);
-    let issues = expect_issues(source_result("kind = \"url\"\n"));
-    assert_eq!(issues.len(), 1);
-    assert_issue(&issues, "source.url", "required");
-    let issues = expect_issues(source_result("kind = \"url\"\nurl = \"   \"\n"));
-    assert_issue(&issues, "source.url", "blank");
-    let short = "0".repeat(63);
-    for bad in ["abc", short.as_str()] {
-        let body = format!(
-            "kind = \"url\"\nurl = \"https://example.com/model.gguf\"\nsha256 = \"{bad}\"\n"
-        );
-        let issues = expect_issues(source_result(&body));
-        assert_eq!(issues.len(), 1);
-        assert_issue(&issues, "source.sha256", "64 hexadecimal");
-    }
-    let body = "kind = \"url\"\nurl = \"https://example.com/model.gguf\"\nrepo = \"Example/model\"\nrevision = \"main\"\nendpoint = \"https://example.com\"\ninclude = [\"a.gguf\"]\nexclude = [\"b.gguf\"]\npath = \"weights/model.gguf\"\n";
-    let issues = expect_issues(source_result(body));
-    for path in [
-        "source.repo",
-        "source.revision",
-        "source.endpoint",
-        "source.include",
-        "source.exclude",
-        "source.path",
-    ] {
-        assert_issue(&issues, path, "not allowed");
+    for uri in ["hf://Example", "ms://Example/a/b"] {
+        let model = source_result(&format!("uri = \"{uri}\"\n")).unwrap();
+        assert_eq!(model.source.uri, uri);
+        assert_eq!(model.source.revision, None);
+        assert!(model.source.include.is_empty());
+        assert!(model.source.exclude.is_empty());
+        assert_eq!(model.source.sha256, None);
     }
 }
 
 #[test]
-fn model_source_rejects_unknown_fields_for_every_kind() {
+fn model_source_https_accepts_uri_and_optional_sha256() {
+    let lower = "0".repeat(64);
+    let mixed = "aB".repeat(32);
+    for sha in [Some(lower.as_str()), Some(mixed.as_str()), None] {
+        let body = match sha {
+            Some(sha) => format!("uri = \"https://example.com/model.gguf\"\nsha256 = \"{sha}\"\n"),
+            None => "uri = \"https://example.com/model.gguf\"\n".to_string(),
+        };
+        let model = source_result(&body).unwrap();
+        assert_eq!(model.source.uri, "https://example.com/model.gguf");
+        assert_eq!(model.source.sha256.as_deref(), sha);
+        assert_eq!(model.source.revision, None);
+        assert!(model.source.include.is_empty());
+        assert!(model.source.exclude.is_empty());
+    }
+}
+
+#[test]
+fn model_source_file_accepts_uri_and_optional_sha256() {
+    let sha = "aB".repeat(32);
+    let body = format!("uri = \"file:///models/example.gguf\"\nsha256 = \"{sha}\"\n");
+    let model = source_result(&body).unwrap();
+    assert_eq!(model.source.uri, "file:///models/example.gguf");
+    assert_eq!(model.source.sha256.as_deref(), Some(sha.as_str()));
+    assert_eq!(model.source.revision, None);
+    assert!(model.source.include.is_empty());
+    assert!(model.source.exclude.is_empty());
+    let model = source_result("uri = \"file:///models/example.gguf\"\n").unwrap();
+    assert_eq!(model.source.sha256, None);
+    let model = source_result("uri = \"file:///models/model file.gguf\"\n").unwrap();
+    assert_eq!(model.source.uri, "file:///models/model file.gguf");
+}
+
+#[test]
+fn model_source_rejects_unsupported_schemes() {
     let cases = [
-        "kind = \"huggingface\"\nrepo = \"Example/model\"\nbogus = 1\n",
-        "kind = \"modelscope\"\nrepo = \"Example/model\"\nbogus = 1\n",
-        "kind = \"local\"\npath = \"weights/model.gguf\"\nbogus = 1\n",
-        "kind = \"url\"\nurl = \"https://example.com/model.gguf\"\nbogus = 1\n",
+        "uri = \"s3://bucket/model\"\n",
+        "uri = \"http://example.com/model.gguf\"\n",
+        "uri = \"ftp://example.com/model.gguf\"\n",
+        "uri = \"HF://Example/model\"\n",
+        "uri = \"MS://Example/model\"\n",
+        "uri = \"Https://example.com/model.gguf\"\n",
+        "uri = \"File:///models/example.gguf\"\n",
+        "uri = \"https:/example.com/model.gguf\"\n",
+        "uri = \"file://models/example.gguf\"\n",
+        "uri = \"example/model\"\n",
+    ];
+    for case in cases {
+        let issues = expect_issues(source_result(case));
+        assert_eq!(issues.len(), 1, "case: {case}");
+        assert_issue(&issues, "source.uri", "scheme");
+    }
+}
+
+#[test]
+fn model_source_https_and_file_require_location() {
+    let issues = expect_issues(source_result("uri = \"https://\"\n"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "source.uri", "https://");
+    let issues = expect_issues(source_result("uri = \"file:///\"\n"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "source.uri", "file:///");
+}
+
+#[test]
+fn model_source_rejects_empty_whitespace_and_control_uri() {
+    let cases = [
+        ("uri = \"\"\n", "empty"),
+        ("uri = \"   \"\n", "empty"),
+        ("uri = \" hf://Example/model\"\n", "whitespace"),
+        ("uri = \"hf://Example/model \"\n", "whitespace"),
+        ("uri = \"https://   \"\n", "whitespace"),
+        ("uri = \"file:///   \"\n", "whitespace"),
+        (r#"uri = "hf://Example/model\u0007""#, "control"),
+        (r#"uri = "hf://Exa\tmple/model""#, "control"),
+        (r#"uri = "https://example.com/model\u007f""#, "control"),
+    ];
+    for (case, needle) in cases {
+        let issues = expect_issues(source_result(case));
+        assert_eq!(issues.len(), 1, "case: {case}");
+        assert_issue(&issues, "source.uri", needle);
+    }
+}
+
+#[test]
+fn model_source_rejects_invalid_hf_ms_repo_ids() {
+    let cases = [
+        "uri = \"hf://\"\n",
+        "uri = \"ms://\"\n",
+        "uri = \"hf:///Example/model\"\n",
+        "uri = \"ms://Example/model/\"\n",
+        "uri = \"hf://Example//model\"\n",
+        "uri = \"ms://a//b\"\n",
+        "uri = \"hf://./model\"\n",
+        "uri = \"ms://Example/..\"\n",
+        "uri = \"hf://Example/model?revision=main\"\n",
+        "uri = \"ms://Example/model#fragment\"\n",
+        "uri = \"hf://Example model\"\n",
+        "uri = \"ms://Example /model\"\n",
+    ];
+    for case in cases {
+        let issues = expect_issues(source_result(case));
+        assert_eq!(issues.len(), 1, "case: {case}");
+        assert_issue(&issues, "source.uri", "repository");
+    }
+}
+
+#[test]
+fn model_source_hf_and_ms_reject_sha256() {
+    let valid = "0".repeat(64);
+    for scheme in ["hf", "ms"] {
+        for sha in [valid.as_str(), "abc"] {
+            let body = format!("uri = \"{scheme}://Example/model\"\nsha256 = \"{sha}\"\n");
+            let issues = expect_issues(source_result(&body));
+            assert_eq!(issues.len(), 1);
+            assert_issue(&issues, "source.sha256", "not allowed");
+        }
+    }
+}
+
+#[test]
+fn model_source_https_and_file_reject_revision() {
+    let cases = [
+        "uri = \"https://example.com/model.gguf\"\nrevision = \"main\"\n",
+        "uri = \"file:///models/example.gguf\"\nrevision = \"main\"\n",
+    ];
+    for case in cases {
+        let issues = expect_issues(source_result(case));
+        assert_eq!(issues.len(), 1);
+        assert_issue(&issues, "source.revision", "not allowed");
+    }
+}
+
+#[test]
+fn model_source_https_and_file_reject_include_and_exclude() {
+    let cases = [
+        "uri = \"https://example.com/model.gguf\"\ninclude = [\"*.gguf\"]\nexclude = [\"*.bin\"]\n",
+        "uri = \"file:///models/example.gguf\"\ninclude = [\"*.gguf\"]\nexclude = [\"*.bin\"]\n",
+    ];
+    for case in cases {
+        let issues = expect_issues(source_result(case));
+        assert_eq!(issues.len(), 2);
+        assert_issue(&issues, "source.include", "empty");
+        assert_issue(&issues, "source.exclude", "empty");
+    }
+}
+
+#[test]
+fn model_source_hf_and_ms_validate_revision_and_patterns() {
+    for scheme in ["hf", "ms"] {
+        let body = format!(
+            "uri = \"{scheme}://Example/model\"\nrevision = \"  \"\ninclude = [\"\", \"  \"]\nexclude = [\"\", \" \"]\n"
+        );
+        let issues = expect_issues(source_result(&body));
+        assert_eq!(issues.len(), 5);
+        assert_issue(&issues, "source.revision", "blank");
+        assert_issue(&issues, "source.include[0]", "blank");
+        assert_issue(&issues, "source.include[1]", "blank");
+        assert_issue(&issues, "source.exclude[0]", "blank");
+        assert_issue(&issues, "source.exclude[1]", "blank");
+    }
+}
+
+#[test]
+fn model_source_https_and_file_validate_sha256() {
+    let invalid = [
+        "abc".to_string(),
+        "0".repeat(63),
+        "0".repeat(65),
+        format!("{}g", "0".repeat(63)),
+    ];
+    let uris = [
+        "https://example.com/model.gguf",
+        "file:///models/example.gguf",
+    ];
+    for uri in uris {
+        for sha in &invalid {
+            let body = format!("uri = \"{uri}\"\nsha256 = \"{sha}\"\n");
+            let issues = expect_issues(source_result(&body));
+            assert_eq!(issues.len(), 1, "sha: {sha}");
+            assert_issue(&issues, "source.sha256", "64 hexadecimal");
+        }
+    }
+}
+
+#[test]
+fn model_source_requires_uri() {
+    for body in ["", "revision = \"main\"\n", "include = [\"*.gguf\"]\n"] {
+        let message = expect_parse_error(source_result(body));
+        assert!(message.contains("uri"), "unexpected message: {message}");
+    }
+}
+
+#[test]
+fn model_source_rejects_unknown_fields_for_every_scheme() {
+    let cases = [
+        "uri = \"hf://Example/model\"\nbogus = 1\n",
+        "uri = \"ms://Example/model\"\nbogus = 1\n",
+        "uri = \"https://example.com/model.gguf\"\nbogus = 1\n",
+        "uri = \"file:///models/example.gguf\"\nbogus = 1\n",
     ];
     for case in cases {
         let message = expect_parse_error(source_result(case));
@@ -474,7 +683,16 @@ fn model_source_rejects_unknown_fields_for_every_kind() {
 }
 
 #[test]
-fn model_source_rejects_unknown_kind() {
-    let message = expect_parse_error(source_result("kind = \"s3\"\nrepo = \"Example/model\"\n"));
-    assert!(message.contains("s3"), "unexpected message: {message}");
+fn model_source_rejects_legacy_fields() {
+    let cases = [
+        "kind = \"huggingface\"\nrepo = \"Example/model\"\n",
+        "uri = \"hf://Example/model\"\nendpoint = \"https://example.com\"\n",
+    ];
+    for case in cases {
+        let message = expect_parse_error(source_result(case));
+        assert!(
+            message.contains("kind") || message.contains("endpoint"),
+            "unexpected message: {message}"
+        );
+    }
 }

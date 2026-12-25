@@ -19,8 +19,7 @@ name = "llama.cpp"
 version = ">=b4500, <b6000"
 
 [source]
-kind = "huggingface"
-repo = "example/tiny-chat"
+uri = "hf://example/tiny-chat"
 "#;
 const ENGINE: &str = r#"schema = 1
 name = "tiny-engine"
@@ -85,8 +84,7 @@ tasks = ["chat"]
 name = "llama.cpp"
 
 [source]
-kind = "local"
-path = "models/tiny-chat"
+uri = "file:///models/tiny-chat"
 "#;
 const MODEL_WITH_UNKNOWN_FIELD: &str = r#"schema = 1
 name = "tiny-chat"
@@ -97,8 +95,7 @@ unknown = true
 name = "llama.cpp"
 
 [source]
-kind = "huggingface"
-repo = "example/tiny-chat"
+uri = "hf://example/tiny-chat"
 "#;
 
 fn write_file(root: &Path, relative: &str, content: &str) {

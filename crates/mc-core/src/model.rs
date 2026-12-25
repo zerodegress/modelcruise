@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use toml::Value;
 
 use crate::config::Validate;
 use crate::config::ValidationIssue;
+use crate::config::is_identifier;
 use crate::config::push_identifier;
 use crate::config::push_nested;
 use crate::config::push_non_blank;
@@ -54,7 +57,7 @@ pub(crate) fn validate_tasks(tasks: &[Task], issues: &mut Vec<ValidationIssue>) 
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineRef {
     pub name: String,
@@ -62,6 +65,8 @@ pub struct EngineRef {
     pub version: Option<String>,
     #[serde(default)]
     pub variant: Option<String>,
+    #[serde(default)]
+    pub config: BTreeMap<String, Value>,
 }
 
 impl Validate for EngineRef {
@@ -70,113 +75,144 @@ impl Validate for EngineRef {
         push_identifier("name", &self.name, &mut issues);
         push_optional_non_blank("version", &self.version, &mut issues);
         push_optional_identifier("variant", &self.variant, &mut issues);
-        issues
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ModelSourceKind {
-    Huggingface,
-    Modelscope,
-    Local,
-    Url,
-}
-
-impl ModelSourceKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Huggingface => "huggingface",
-            Self::Modelscope => "modelscope",
-            Self::Local => "local",
-            Self::Url => "url",
+        for key in self.config.keys() {
+            if !is_identifier(key) {
+                let message = "config key must be a valid identifier";
+                let path = format!("config.{key}");
+                issues.push(ValidationIssue::new(path, message));
+            }
         }
+        issues
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSource {
-    pub kind: ModelSourceKind,
-    #[serde(default)]
-    pub repo: Option<String>,
+    pub uri: String,
     #[serde(default)]
     pub revision: Option<String>,
-    #[serde(default)]
-    pub endpoint: Option<String>,
     #[serde(default)]
     pub include: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
     #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
     pub sha256: Option<String>,
 }
 
-fn check_required(issues: &mut Vec<ValidationIssue>, path: &str, present: bool, kind: &str) {
-    if !present {
-        let message = format!("is required for {kind} sources");
-        issues.push(ValidationIssue::new(path, message));
-    }
+fn has_control_char(value: &str) -> bool {
+    value.chars().any(char::is_control)
 }
 
-fn check_allowed(issues: &mut Vec<ValidationIssue>, path: &str, present: bool, kind: &str) {
-    if present {
-        let message = format!("is not allowed for {kind} sources");
-        issues.push(ValidationIssue::new(path, message));
-    }
+fn has_whitespace_or_control(value: &str) -> bool {
+    value
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
 }
 
-fn check_string_list(issues: &mut Vec<ValidationIssue>, path: &str, items: &[String]) {
+fn is_valid_repository_id(repo: &str) -> bool {
+    if repo.contains('?') || repo.contains('#') || has_whitespace_or_control(repo) {
+        return false;
+    }
+    repo.split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn check_patterns(issues: &mut Vec<ValidationIssue>, path: &str, items: &[String]) {
     for (index, item) in items.iter().enumerate() {
         let item_path = format!("{path}[{index}]");
         push_non_blank(&item_path, item, issues);
     }
 }
 
+fn check_empty(issues: &mut Vec<ValidationIssue>, path: &str, items: &[String], scheme: &str) {
+    if !items.is_empty() {
+        let message = format!("must be empty for {scheme} sources");
+        issues.push(ValidationIssue::new(path, message));
+    }
+}
+
+impl ModelSource {
+    fn validate_repository(&self, scheme: &str, repo: &str, issues: &mut Vec<ValidationIssue>) {
+        if !is_valid_repository_id(repo) {
+            let message = format!("must contain a valid repository id after {scheme}");
+            issues.push(ValidationIssue::new("uri", message));
+        }
+        push_optional_non_blank("revision", &self.revision, issues);
+        check_patterns(issues, "include", &self.include);
+        check_patterns(issues, "exclude", &self.exclude);
+        if self.sha256.is_some() {
+            let message = format!("is not allowed for {scheme} sources");
+            issues.push(ValidationIssue::new("sha256", message));
+        }
+    }
+
+    fn validate_https(&self, rest: &str, issues: &mut Vec<ValidationIssue>) {
+        if rest.is_empty() {
+            let message = "must include a URL after https://";
+            issues.push(ValidationIssue::new("uri", message));
+        }
+        if rest.chars().any(char::is_whitespace) {
+            let message = "must not contain whitespace";
+            issues.push(ValidationIssue::new("uri", message));
+        }
+        if self.revision.is_some() {
+            let message = "is not allowed for https:// sources";
+            issues.push(ValidationIssue::new("revision", message));
+        }
+        check_empty(issues, "include", &self.include, "https://");
+        check_empty(issues, "exclude", &self.exclude, "https://");
+        if let Some(sha256) = &self.sha256 {
+            push_sha256("sha256", sha256, issues);
+        }
+    }
+
+    fn validate_file(&self, path: &str, issues: &mut Vec<ValidationIssue>) {
+        if path.is_empty() {
+            let message = "must include a path after file:///";
+            issues.push(ValidationIssue::new("uri", message));
+        }
+        if self.revision.is_some() {
+            let message = "is not allowed for file:/// sources";
+            issues.push(ValidationIssue::new("revision", message));
+        }
+        check_empty(issues, "include", &self.include, "file:///");
+        check_empty(issues, "exclude", &self.exclude, "file:///");
+        if let Some(sha256) = &self.sha256 {
+            push_sha256("sha256", sha256, issues);
+        }
+    }
+}
+
 impl Validate for ModelSource {
     fn validate(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        let kind = self.kind.as_str();
-        match self.kind {
-            ModelSourceKind::Huggingface | ModelSourceKind::Modelscope => {
-                check_required(&mut issues, "repo", self.repo.is_some(), kind);
-                push_optional_non_blank("repo", &self.repo, &mut issues);
-                push_optional_non_blank("revision", &self.revision, &mut issues);
-                push_optional_non_blank("endpoint", &self.endpoint, &mut issues);
-                check_string_list(&mut issues, "include", &self.include);
-                check_string_list(&mut issues, "exclude", &self.exclude);
-                check_allowed(&mut issues, "path", self.path.is_some(), kind);
-                check_allowed(&mut issues, "url", self.url.is_some(), kind);
-                check_allowed(&mut issues, "sha256", self.sha256.is_some(), kind);
-            }
-            ModelSourceKind::Local => {
-                check_required(&mut issues, "path", self.path.is_some(), kind);
-                push_optional_non_blank("path", &self.path, &mut issues);
-                check_allowed(&mut issues, "repo", self.repo.is_some(), kind);
-                check_allowed(&mut issues, "revision", self.revision.is_some(), kind);
-                check_allowed(&mut issues, "endpoint", self.endpoint.is_some(), kind);
-                check_allowed(&mut issues, "include", !self.include.is_empty(), kind);
-                check_allowed(&mut issues, "exclude", !self.exclude.is_empty(), kind);
-                check_allowed(&mut issues, "url", self.url.is_some(), kind);
-                check_allowed(&mut issues, "sha256", self.sha256.is_some(), kind);
-            }
-            ModelSourceKind::Url => {
-                check_required(&mut issues, "url", self.url.is_some(), kind);
-                push_optional_non_blank("url", &self.url, &mut issues);
-                if let Some(sha256) = &self.sha256 {
-                    push_sha256("sha256", sha256, &mut issues);
-                }
-                check_allowed(&mut issues, "repo", self.repo.is_some(), kind);
-                check_allowed(&mut issues, "revision", self.revision.is_some(), kind);
-                check_allowed(&mut issues, "endpoint", self.endpoint.is_some(), kind);
-                check_allowed(&mut issues, "include", !self.include.is_empty(), kind);
-                check_allowed(&mut issues, "exclude", !self.exclude.is_empty(), kind);
-                check_allowed(&mut issues, "path", self.path.is_some(), kind);
-            }
+        let uri = self.uri.as_str();
+        if uri.trim().is_empty() {
+            issues.push(ValidationIssue::new("uri", "must not be empty"));
+            return issues;
+        }
+        if uri.trim() != uri {
+            let message = "must not have leading or trailing whitespace";
+            issues.push(ValidationIssue::new("uri", message));
+            return issues;
+        }
+        if has_control_char(uri) {
+            let message = "must not contain control characters";
+            issues.push(ValidationIssue::new("uri", message));
+            return issues;
+        }
+        if let Some(repo) = uri.strip_prefix("hf://") {
+            self.validate_repository("hf://", repo, &mut issues);
+        } else if let Some(repo) = uri.strip_prefix("ms://") {
+            self.validate_repository("ms://", repo, &mut issues);
+        } else if let Some(rest) = uri.strip_prefix("https://") {
+            self.validate_https(rest, &mut issues);
+        } else if let Some(path) = uri.strip_prefix("file:///") {
+            self.validate_file(path, &mut issues);
+        } else {
+            let message = "must use a supported URI scheme: hf://, ms://, https://, or file:///";
+            issues.push(ValidationIssue::new("uri", message));
         }
         issues
     }

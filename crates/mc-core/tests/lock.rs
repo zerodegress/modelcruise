@@ -1,6 +1,5 @@
 use mc_core::config::Validate;
 use mc_core::lock::ModelLock;
-use mc_core::model::ModelSourceKind;
 use serde_json::Value;
 
 const LOCK_JSON: &str = r#"{
@@ -14,8 +13,7 @@ const LOCK_JSON: &str = r#"{
   "model_sources": [
     {
       "source": {
-        "kind": "huggingface",
-        "repo": "Example/model-gguf",
+        "uri": "hf://Example/model-gguf",
         "revision": "main",
         "include": ["model-q4_k_m.gguf"]
       },
@@ -76,8 +74,12 @@ fn model_lock_example_parses() {
     assert_eq!(lock.definition.digest, ZERO_DIGEST);
     assert_eq!(lock.model_sources.len(), 1);
     let source = &lock.model_sources[0];
-    assert_eq!(source.source.kind, ModelSourceKind::Huggingface);
-    assert_eq!(source.source.repo.as_deref(), Some("Example/model-gguf"));
+    assert_eq!(source.source.uri, "hf://Example/model-gguf");
+    assert_eq!(source.source.revision.as_deref(), Some("main"));
+    assert_eq!(source.source.include.len(), 1);
+    assert_eq!(source.source.include[0], "model-q4_k_m.gguf");
+    assert!(source.source.exclude.is_empty());
+    assert_eq!(source.source.sha256, None);
     assert_eq!(source.revision.as_deref(), Some("main"));
     assert_eq!(source.files.len(), 1);
     assert_eq!(source.files[0].path, "model-q4_k_m.gguf");
@@ -133,6 +135,41 @@ fn model_lock_accepts_missing_optional_fields() {
 }
 
 #[test]
+fn model_lock_accepts_https_source_with_sha256() {
+    let sha = "0".repeat(64);
+    let mut value: Value = serde_json::from_str(LOCK_JSON).unwrap();
+    value["model_sources"][0]["source"] = serde_json::json!({
+        "uri": "https://example.com/model.gguf",
+        "sha256": sha.clone(),
+    });
+    let lock: ModelLock = serde_json::from_value(value).unwrap();
+    let source = &lock.model_sources[0].source;
+    assert_eq!(source.uri, "https://example.com/model.gguf");
+    assert_eq!(source.revision, None);
+    assert!(source.include.is_empty());
+    assert!(source.exclude.is_empty());
+    assert_eq!(source.sha256.as_deref(), Some(sha.as_str()));
+    let roundtripped: ModelLock =
+        serde_json::from_value(serde_json::to_value(&lock).unwrap()).unwrap();
+    assert_eq!(roundtripped, lock);
+}
+
+#[test]
+fn model_lock_accepts_source_with_only_uri() {
+    let mut value: Value = serde_json::from_str(LOCK_JSON).unwrap();
+    value["model_sources"][0]["source"] = serde_json::json!({
+        "uri": "file:///models/example.gguf",
+    });
+    let lock: ModelLock = serde_json::from_value(value).unwrap();
+    let source = &lock.model_sources[0].source;
+    assert_eq!(source.uri, "file:///models/example.gguf");
+    assert_eq!(source.revision, None);
+    assert!(source.include.is_empty());
+    assert!(source.exclude.is_empty());
+    assert_eq!(source.sha256, None);
+}
+
+#[test]
 fn model_lock_schema_must_be_one() {
     let mut value: Value = serde_json::from_str(LOCK_JSON).unwrap();
     value["schema"] = serde_json::json!(2);
@@ -183,7 +220,19 @@ fn model_lock_rejects_invalid_field_shapes() {
         value["definition"]["digest"] = serde_json::json!(1);
     });
     assert_rejected(|value| {
-        value["model_sources"][0]["source"]["kind"] = serde_json::json!("s3");
+        value["model_sources"][0]["source"]["uri"] = serde_json::json!(1);
+    });
+    assert_rejected(|value| {
+        value["model_sources"][0]["source"]
+            .as_object_mut()
+            .unwrap()
+            .remove("uri");
+    });
+    assert_rejected(|value| {
+        value["model_sources"][0]["source"]["include"] = serde_json::json!("model.gguf");
+    });
+    assert_rejected(|value| {
+        value["model_sources"][0]["source"]["sha256"] = serde_json::json!(1);
     });
     assert_rejected(|value| {
         value["model_sources"][0]["files"][0]["size"] = serde_json::json!(-1);
