@@ -10,6 +10,13 @@ workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
+mc-app = { path = "../mc-app" }
+serde.workspace = true
+futures-util.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
+tempfile.workspace = true
+tar.workspace = true
+flate2.workspace = true

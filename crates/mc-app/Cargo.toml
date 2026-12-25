@@ -5,3 +5,20 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+mc-core = { path = "../mc-core" }
+mc-store = { path = "../mc-store" }
+mc-sources = { path = "../mc-sources" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true
+tar.workspace = true
+flate2.workspace = true
