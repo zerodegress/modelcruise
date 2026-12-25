@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use mc_sources::registry::{LintCounts, Severity, lint_registry};
+use mc_sources::registry::{LintCounts, Severity, lint_registry, load_registry};
 use tempfile::tempdir;
 
 const REGISTRY: &str = r#"schema = 1
@@ -142,6 +142,149 @@ fn valid_full_fixture_lints_cleanly() {
     assert_eq!(report.error_count(), 0);
     assert_eq!(report.warning_count(), 0);
     assert!(report.passed());
+}
+
+fn write_model(root: &Path, name: &str) {
+    let content = format!(
+        "schema = 1\nname = \"{name}\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"llama.cpp\"\n\n[source]\nuri = \"file:///models/{name}\"\n"
+    );
+    write_file(root, &format!("models/{name}/model.toml"), &content);
+}
+
+#[test]
+fn load_registry_collects_valid_entries_and_raw_content() {
+    let temp = tempdir().unwrap();
+    write_full_registry(temp.path());
+    let loaded = load_registry(temp.path());
+    assert_eq!(
+        loaded
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.name.as_deref()),
+        Some("example")
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.models.len(), 1);
+    assert_eq!(loaded.models[0].manifest.name, "tiny-chat");
+    assert_eq!(loaded.models[0].content, MODEL);
+    assert_eq!(loaded.engines.len(), 1);
+    assert_eq!(loaded.engines[0].name, "tiny-engine");
+    assert_eq!(loaded.engine_packages.len(), 1);
+    assert_eq!(loaded.engine_packages[0].name, "tiny-engine");
+    assert_eq!(loaded.driver_packages.len(), 1);
+    assert_eq!(loaded.driver_packages[0].name, "tiny-driver");
+}
+
+#[test]
+fn load_registry_matches_lint_diagnostics_and_sorts_collected_entries() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    write_file(root, "registry.toml", REGISTRY);
+    write_model(root, "zeta");
+    write_model(root, "alpha");
+    write_file(root, "models/bad/model.toml", MODEL);
+    for name in ["zeta-engine", "alpha-engine"] {
+        let content = ENGINE.replace("tiny-engine", name);
+        write_file(root, &format!("engines/{name}/engine.toml"), &content);
+    }
+    write_file(root, "engines/broken/engine.toml", "schema = [\n");
+    let another = ENGINE_PACKAGE
+        .replace("tiny-engine", "another-engine")
+        .replace("2026.12.0", "0.1.0");
+    write_file(root, "packages/engine/another-engine/0.1.0.toml", &another);
+    write_file(
+        root,
+        "packages/engine/tiny-engine/2026.12.0.toml",
+        ENGINE_PACKAGE,
+    );
+    write_file(
+        root,
+        "packages/driver/tiny-driver/0.5.0.toml",
+        LOCAL_DRIVER_PACKAGE,
+    );
+
+    let report = lint_registry(root);
+    let loaded = load_registry(root);
+    assert_eq!(loaded.diagnostics, report.diagnostics);
+    assert_eq!(loaded.models.len(), report.counts.models);
+    assert_eq!(loaded.engines.len(), report.counts.engines);
+    assert_eq!(loaded.engine_packages.len(), report.counts.engine_packages);
+    assert_eq!(loaded.driver_packages.len(), report.counts.driver_packages);
+    assert_eq!(
+        loaded
+            .models
+            .iter()
+            .map(|loaded| loaded.manifest.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "zeta"]
+    );
+    assert_eq!(
+        loaded
+            .engines
+            .iter()
+            .map(|engine| engine.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha-engine", "zeta-engine"]
+    );
+    assert_eq!(
+        loaded
+            .engine_packages
+            .iter()
+            .map(|package| (package.name.as_str(), package.version.to_string()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("another-engine", "0.1.0".to_string()),
+            ("tiny-engine", "2026.12.0".to_string()),
+        ]
+    );
+    assert_eq!(
+        loaded
+            .driver_packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tiny-driver"]
+    );
+    assert_eq!(
+        loaded.models[0].content,
+        "schema = 1\nname = \"alpha\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"llama.cpp\"\n\n[source]\nuri = \"file:///models/alpha\"\n"
+    );
+    assert!(loaded.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == Severity::Warning
+            && diagnostic.path == "packages/driver/tiny-driver/0.5.0.toml"
+    }));
+    assert!(loaded.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == Severity::Error && diagnostic.path == "models/bad/model.toml"
+    }));
+    assert!(loaded.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == Severity::Error && diagnostic.path == "engines/broken/engine.toml"
+    }));
+}
+
+#[test]
+fn load_registry_root_errors_match_lint() {
+    let temp = tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    let report = lint_registry(&missing);
+    let loaded = load_registry(&missing);
+    assert!(loaded.registry.is_none());
+    assert!(loaded.models.is_empty());
+    assert!(loaded.engines.is_empty());
+    assert!(loaded.engine_packages.is_empty());
+    assert!(loaded.driver_packages.is_empty());
+    assert_eq!(loaded.diagnostics, report.diagnostics);
+    assert!(!missing.exists());
+
+    let file = temp.path().join("not-a-directory");
+    fs::write(&file, "content").unwrap();
+    let report = lint_registry(&file);
+    let loaded = load_registry(&file);
+    assert!(loaded.registry.is_none());
+    assert!(loaded.models.is_empty());
+    assert!(loaded.engines.is_empty());
+    assert!(loaded.engine_packages.is_empty());
+    assert!(loaded.driver_packages.is_empty());
+    assert_eq!(loaded.diagnostics, report.diagnostics);
 }
 
 #[test]

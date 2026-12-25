@@ -78,39 +78,119 @@ impl Diagnostic {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LoadedRegistry {
+    pub registry: Option<RegistryFile>,
+    pub models: Vec<LoadedModel>,
+    pub engines: Vec<EngineDefinition>,
+    pub engine_packages: Vec<PackageManifest>,
+    pub driver_packages: Vec<PackageManifest>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedModel {
+    pub manifest: ModelManifest,
+    pub content: String,
+}
+
+#[derive(Default)]
+struct Collected {
+    registry: Option<RegistryFile>,
+    models: Vec<LoadedModel>,
+    engines: Vec<EngineDefinition>,
+    engine_packages: Vec<PackageManifest>,
+    driver_packages: Vec<PackageManifest>,
+    diagnostics: Vec<Diagnostic>,
+}
+
 pub fn lint_registry(root: &Path) -> LintReport {
-    match fs::metadata(root) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return root_error("registry root is not a directory"),
-        Err(error) => return root_error(format!("failed to access registry root: {error}")),
+    if let Some(diagnostic) = root_diagnostic(root) {
+        return LintReport {
+            registry: None,
+            counts: LintCounts::default(),
+            diagnostics: vec![diagnostic],
+        };
     }
-    let mut report = LintReport {
-        registry: None,
-        counts: LintCounts::default(),
-        diagnostics: Vec::new(),
-    };
-    scan_registry_file(root, &mut report);
-    scan_models(root, &mut report);
-    scan_engines(root, &mut report);
-    scan_packages(root, &mut report);
-    sort_diagnostics(&mut report);
-    report
-}
-
-fn root_error(message: impl Into<String>) -> LintReport {
+    let mut collected = collect_registry(root);
+    sort_diagnostics(&mut collected.diagnostics);
+    let registry = collected
+        .registry
+        .as_ref()
+        .and_then(|registry| registry.name.clone());
     LintReport {
-        registry: None,
-        counts: LintCounts::default(),
-        diagnostics: vec![Diagnostic::error(".", message)],
+        registry,
+        counts: LintCounts {
+            models: collected.models.len(),
+            engines: collected.engines.len(),
+            engine_packages: collected.engine_packages.len(),
+            driver_packages: collected.driver_packages.len(),
+        },
+        diagnostics: collected.diagnostics,
     }
 }
 
-fn scan_registry_file(root: &Path, report: &mut LintReport) {
+pub fn load_registry(root: &Path) -> LoadedRegistry {
+    if let Some(diagnostic) = root_diagnostic(root) {
+        return LoadedRegistry {
+            registry: None,
+            models: Vec::new(),
+            engines: Vec::new(),
+            engine_packages: Vec::new(),
+            driver_packages: Vec::new(),
+            diagnostics: vec![diagnostic],
+        };
+    }
+    let mut collected = collect_registry(root);
+    sort_diagnostics(&mut collected.diagnostics);
+    let Collected {
+        registry,
+        mut models,
+        mut engines,
+        mut engine_packages,
+        mut driver_packages,
+        diagnostics,
+    } = collected;
+    models.sort_by_key(|loaded| loaded.manifest.name.clone());
+    engines.sort_by_key(|engine| engine.name.clone());
+    engine_packages.sort_by_key(|package| (package.name.clone(), package.version.clone()));
+    driver_packages.sort_by_key(|package| (package.name.clone(), package.version.clone()));
+    LoadedRegistry {
+        registry,
+        models,
+        engines,
+        engine_packages,
+        driver_packages,
+        diagnostics,
+    }
+}
+
+fn root_diagnostic(root: &Path) -> Option<Diagnostic> {
+    match fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => None,
+        Ok(_) => Some(Diagnostic::error(".", "registry root is not a directory")),
+        Err(error) => Some(Diagnostic::error(
+            ".",
+            format!("failed to access registry root: {error}"),
+        )),
+    }
+}
+
+fn collect_registry(root: &Path) -> Collected {
+    let mut collected = Collected::default();
+    scan_registry_file(root, &mut collected);
+    scan_models(root, &mut collected);
+    scan_engines(root, &mut collected);
+    scan_packages(root, &mut collected);
+    collected
+}
+
+fn scan_registry_file(root: &Path, collected: &mut Collected) {
     let manifest_path = root.join("registry.toml");
     let content = match fs::read_to_string(&manifest_path) {
         Ok(content) => content,
         Err(error) => {
-            report.diagnostics.push(Diagnostic::error(
+            collected.diagnostics.push(Diagnostic::error(
                 "registry.toml",
                 format!("failed to read registry manifest: {error}"),
             ));
@@ -118,14 +198,14 @@ fn scan_registry_file(root: &Path, report: &mut LintReport) {
         }
     };
     match parse_toml::<RegistryFile>(&content) {
-        Ok(registry) => report.registry = registry.name,
-        Err(error) => report
+        Ok(registry) => collected.registry = Some(registry),
+        Err(error) => collected
             .diagnostics
             .push(Diagnostic::error("registry.toml", error.to_string())),
     }
 }
 
-fn scan_models(root: &Path, report: &mut LintReport) {
+fn scan_models(root: &Path, collected: &mut Collected) {
     let directory = root.join("models");
     if !directory.is_dir() {
         return;
@@ -133,7 +213,7 @@ fn scan_models(root: &Path, report: &mut LintReport) {
     let entries = match sorted_entries(&directory) {
         Ok(entries) => entries,
         Err(error) => {
-            report.diagnostics.push(Diagnostic::error(
+            collected.diagnostics.push(Diagnostic::error(
                 "models",
                 format!("failed to read models directory: {error}"),
             ));
@@ -152,7 +232,7 @@ fn scan_models(root: &Path, report: &mut LintReport) {
         let content = match fs::read_to_string(&manifest_path) {
             Ok(content) => content,
             Err(error) => {
-                report.diagnostics.push(Diagnostic::error(
+                collected.diagnostics.push(Diagnostic::error(
                     relative_path,
                     format!("failed to read model manifest: {error}"),
                 ));
@@ -162,14 +242,14 @@ fn scan_models(root: &Path, report: &mut LintReport) {
         let manifest = match parse_toml::<ModelManifest>(&content) {
             Ok(manifest) => manifest,
             Err(error) => {
-                report
+                collected
                     .diagnostics
                     .push(Diagnostic::error(relative_path, error.to_string()));
                 continue;
             }
         };
         if manifest.name != directory_name {
-            report.diagnostics.push(Diagnostic::error(
+            collected.diagnostics.push(Diagnostic::error(
                 relative_path,
                 format!(
                     "directory name \"{directory_name}\" does not match model name \"{}\"",
@@ -178,11 +258,11 @@ fn scan_models(root: &Path, report: &mut LintReport) {
             ));
             continue;
         }
-        report.counts.models += 1;
+        collected.models.push(LoadedModel { manifest, content });
     }
 }
 
-fn scan_engines(root: &Path, report: &mut LintReport) {
+fn scan_engines(root: &Path, collected: &mut Collected) {
     let directory = root.join("engines");
     if !directory.is_dir() {
         return;
@@ -190,7 +270,7 @@ fn scan_engines(root: &Path, report: &mut LintReport) {
     let entries = match sorted_entries(&directory) {
         Ok(entries) => entries,
         Err(error) => {
-            report.diagnostics.push(Diagnostic::error(
+            collected.diagnostics.push(Diagnostic::error(
                 "engines",
                 format!("failed to read engines directory: {error}"),
             ));
@@ -209,7 +289,7 @@ fn scan_engines(root: &Path, report: &mut LintReport) {
         let content = match fs::read_to_string(&manifest_path) {
             Ok(content) => content,
             Err(error) => {
-                report.diagnostics.push(Diagnostic::error(
+                collected.diagnostics.push(Diagnostic::error(
                     relative_path,
                     format!("failed to read engine manifest: {error}"),
                 ));
@@ -219,14 +299,14 @@ fn scan_engines(root: &Path, report: &mut LintReport) {
         let manifest = match parse_toml::<EngineDefinition>(&content) {
             Ok(manifest) => manifest,
             Err(error) => {
-                report
+                collected
                     .diagnostics
                     .push(Diagnostic::error(relative_path, error.to_string()));
                 continue;
             }
         };
         if manifest.name != directory_name {
-            report.diagnostics.push(Diagnostic::error(
+            collected.diagnostics.push(Diagnostic::error(
                 relative_path,
                 format!(
                     "directory name \"{directory_name}\" does not match engine name \"{}\"",
@@ -235,11 +315,11 @@ fn scan_engines(root: &Path, report: &mut LintReport) {
             ));
             continue;
         }
-        report.counts.engines += 1;
+        collected.engines.push(manifest);
     }
 }
 
-fn scan_packages(root: &Path, report: &mut LintReport) {
+fn scan_packages(root: &Path, collected: &mut Collected) {
     let packages_directory = root.join("packages");
     if !packages_directory.is_dir() {
         return;
@@ -252,7 +332,7 @@ fn scan_packages(root: &Path, report: &mut LintReport) {
         let package_directories = match sorted_entries(&kind_directory) {
             Ok(entries) => entries,
             Err(error) => {
-                report.diagnostics.push(Diagnostic::error(
+                collected.diagnostics.push(Diagnostic::error(
                     format!("packages/{path_kind}"),
                     format!("failed to read {path_kind} packages directory: {error}"),
                 ));
@@ -266,7 +346,7 @@ fn scan_packages(root: &Path, report: &mut LintReport) {
             let files = match sorted_entries(&directory_path) {
                 Ok(entries) => entries,
                 Err(error) => {
-                    report.diagnostics.push(Diagnostic::error(
+                    collected.diagnostics.push(Diagnostic::error(
                         format!("packages/{path_kind}/{directory_name}"),
                         format!("failed to read package directory: {error}"),
                     ));
@@ -284,7 +364,7 @@ fn scan_packages(root: &Path, report: &mut LintReport) {
                     path_kind,
                     &directory_name,
                     &file_name,
-                    report,
+                    collected,
                 );
             }
         }
@@ -297,12 +377,12 @@ fn scan_package_file(
     path_kind: &str,
     directory_name: &str,
     file_name: &str,
-    report: &mut LintReport,
+    collected: &mut Collected,
 ) {
     let content = match fs::read_to_string(file_path) {
         Ok(content) => content,
         Err(error) => {
-            report.diagnostics.push(Diagnostic::error(
+            collected.diagnostics.push(Diagnostic::error(
                 relative_path,
                 format!("failed to read package manifest: {error}"),
             ));
@@ -312,14 +392,14 @@ fn scan_package_file(
     let manifest = match parse_toml::<PackageManifest>(&content) {
         Ok(manifest) => manifest,
         Err(error) => {
-            report
+            collected
                 .diagnostics
                 .push(Diagnostic::error(relative_path, error.to_string()));
             return;
         }
     };
     if matches!(&manifest.source.kind, PackageSourceKind::Local) {
-        report
+        collected
             .diagnostics
             .push(Diagnostic::warning(relative_path, LOCAL_SOURCE_MESSAGE));
     }
@@ -351,14 +431,14 @@ fn scan_package_file(
         ));
     }
     if !problems.is_empty() {
-        report
+        collected
             .diagnostics
             .push(Diagnostic::error(relative_path, problems.join("; ")));
         return;
     }
     match path_kind {
-        "engine" => report.counts.engine_packages += 1,
-        "driver" => report.counts.driver_packages += 1,
+        "engine" => collected.engine_packages.push(manifest),
+        "driver" => collected.driver_packages.push(manifest),
         _ => {}
     }
 }
@@ -383,8 +463,8 @@ fn is_toml_file(file_name: &str) -> bool {
         == Some("toml")
 }
 
-fn sort_diagnostics(report: &mut LintReport) {
-    report.diagnostics.sort_by(|left, right| {
+fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
+    diagnostics.sort_by(|left, right| {
         left.path
             .cmp(&right.path)
             .then(severity_rank(left.severity).cmp(&severity_rank(right.severity)))
