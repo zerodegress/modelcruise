@@ -1,0 +1,14 @@
+[package]
+name = "mc-sources"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mc-core = { path = "../mc-core" }
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

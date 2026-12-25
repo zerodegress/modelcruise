@@ -1,0 +1,23 @@
+[package]
+name = "mc-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mc"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+mc-sources = { path = "../mc-sources" }
+mc-api = { path = "../mc-api" }
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

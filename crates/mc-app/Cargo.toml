@@ -1,0 +1,7 @@
+[package]
+name = "mc-app"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

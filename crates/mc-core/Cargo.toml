@@ -1,0 +1,16 @@
+[package]
+name = "mc-core"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+semver.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
