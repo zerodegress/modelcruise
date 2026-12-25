@@ -1,3 +1,4 @@
+mod chat;
 mod client;
 mod commands;
 mod lint;
@@ -31,6 +32,10 @@ enum Command {
     List(ListArgs),
     Show(ShowArgs),
     Rm(RmArgs),
+    Load(LoadArgs),
+    Unload(UnloadArgs),
+    Ps(PsArgs),
+    Run(RunArgs),
 }
 
 #[derive(Args)]
@@ -164,6 +169,33 @@ struct RmArgs {
     json: bool,
 }
 
+#[derive(Args)]
+struct LoadArgs {
+    name: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct UnloadArgs {
+    name: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PsArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    name: String,
+    #[arg(long, value_name = "TEXT")]
+    prompt: Option<String>,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -176,6 +208,10 @@ async fn main() -> ExitCode {
         Command::List(args) => commands::list_models(args.json).await,
         Command::Show(args) => commands::show_model(&args.name, args.json).await,
         Command::Rm(args) => commands::remove_model(&args.name, args.json).await,
+        Command::Load(args) => commands::load_model(&args.name, args.json).await,
+        Command::Unload(args) => commands::unload_model(&args.name, args.json).await,
+        Command::Ps(args) => commands::ps(args.json).await,
+        Command::Run(args) => chat::run(&args.name, args.prompt.as_deref()).await,
     }
 }
 

@@ -9,6 +9,8 @@ use flate2::write::GzEncoder;
 use serde_json::Value;
 use tar::Builder;
 use tar::Header;
+use wiremock::matchers::{body_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const REGISTRY: &str = r#"schema = 1
 name = "example"
@@ -416,6 +418,70 @@ fn mock_ndjson_server(body: String) -> (String, std::thread::JoinHandle<()>) {
         stream.flush().expect("flush mock response");
     });
     (url, handle)
+}
+
+fn mock_command(mock_server: &MockServer, args: &[&str]) -> Command {
+    let mut command = mc_command(args);
+    command.env("MC_SERVER", mock_server.uri());
+    command.env_remove("MC_HOME");
+    command.env_remove("MC_REGISTRY");
+    command
+}
+
+fn run_mock(mock_server: &MockServer, args: &[&str]) -> Output {
+    let mut command = mock_command(mock_server, args);
+    command.output().expect("run mc against mock")
+}
+
+fn run_mock_with_stdin(
+    mock_server: &MockServer,
+    args: &[&str],
+    stdin_data: &str,
+    timeout: Duration,
+) -> Output {
+    let mut command = mock_command(mock_server, args);
+    command.stdin(Stdio::piped());
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mc");
+    {
+        let mut stdin = child.stdin.take().expect("mc stdin");
+        let _ = stdin.write_all(stdin_data.as_bytes());
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().expect("poll mc") {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("mc did not exit within {timeout:?}");
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    child.wait_with_output().expect("collect mc output")
+}
+
+fn sse_response_body(chunks: &[Option<&str>]) -> String {
+    let mut body = String::new();
+    for chunk in chunks {
+        let data = match chunk {
+            Some(content) => serde_json::json!({"choices": [{"delta": {"content": content}}]}),
+            None => serde_json::json!({"choices": [{"delta": {"content": null}}]}),
+        };
+        body.push_str("data: ");
+        body.push_str(&data.to_string());
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+fn sse_template(chunks: &[Option<&str>]) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(sse_response_body(chunks), "text/event-stream")
 }
 
 #[test]
@@ -1199,4 +1265,295 @@ fn pull_stream_error_event_exits_one() {
         "fetching broken.bin (10 bytes)\nprogress broken.bin: 50% (5/10)\n"
     );
     assert_eq!(stderr_text(&output), "error: simulated stream failure\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_prompt_command() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_json(serde_json::json!({
+            "model": "demo-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": false,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "hello back"}}],
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_json(serde_json::json!({
+            "model": "demo-model",
+            "messages": [{"role": "user", "content": "empty"}],
+            "stream": false,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": null}}],
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_json(serde_json::json!({
+            "model": "missing-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+        })))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "model `missing-model` not found",
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["run", "demo-model", "--prompt", "hello"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "hello back\n");
+    assert!(output.stderr.is_empty());
+
+    let output = run_mock(&mock_server, &["run", "demo-model", "--prompt", "empty"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "\n");
+    assert!(output.stderr.is_empty());
+
+    let output = run_mock(&mock_server, &["run", "missing-model", "--prompt", "hi"]);
+    assert_client_error(&output);
+    assert_eq!(
+        stderr_text(&output),
+        "error: model `missing-model` not found\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_repl_command() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_json(serde_json::json!({
+            "model": "demo-model",
+            "messages": [{"role": "user", "content": "first line"}],
+            "stream": true,
+        })))
+        .respond_with(sse_template(&[Some("Hel"), Some("lo"), None]))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_json(serde_json::json!({
+            "model": "demo-model",
+            "messages": [{"role": "user", "content": "second line"}],
+            "stream": true,
+        })))
+        .respond_with(sse_template(&[Some("World")]))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock_with_stdin(
+        &mock_server,
+        &["run", "demo-model"],
+        "\nfirst line\r\n\nsecond line\r\n",
+        Duration::from_secs(10),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "Hello\nWorld\n");
+    assert!(output.stderr.is_empty());
+    let requests = mock_server
+        .received_requests()
+        .await
+        .expect("recorded requests");
+    assert_eq!(requests.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_repl_errors_on_non_2xx() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "mock chat failure",
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock_with_stdin(
+        &mock_server,
+        &["run", "demo-model"],
+        "hello\n",
+        Duration::from_secs(10),
+    );
+    assert_client_error(&output);
+    assert_eq!(stderr_text(&output), "error: mock chat failure\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_load_command() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/models/demo-model/load"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model": "demo-model",
+            "pid": 1234,
+            "port": 4567,
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/models/missing-model/load"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "mock load failure",
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["load", "demo-model"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout_text(&output),
+        "loaded model demo-model (pid 1234, port 4567)\n"
+    );
+    assert!(output.stderr.is_empty());
+
+    let output = run_mock(&mock_server, &["load", "demo-model", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let expected = serde_json::json!({"model": "demo-model", "pid": 1234, "port": 4567});
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse load json");
+    assert_eq!(value, expected);
+    assert!(stdout_text(&output).starts_with("{\n  "));
+
+    let output = run_mock(&mock_server, &["load", "missing-model"]);
+    assert_client_error(&output);
+    assert_eq!(stderr_text(&output), "error: mock load failure\n");
+
+    let output = run_mock(&mock_server, &["load", "missing-model", "--json"]);
+    assert_client_error(&output);
+    assert_eq!(stderr_text(&output), "error: mock load failure\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_unload_command() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/models/demo-model/unload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "unloaded": "demo-model",
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/models/missing-model/unload"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "mock unload failure",
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["unload", "demo-model"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "unloaded model demo-model\n");
+    assert!(output.stderr.is_empty());
+
+    let output = run_mock(&mock_server, &["unload", "demo-model", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse unload json");
+    assert_eq!(value, serde_json::json!({"unloaded": "demo-model"}));
+
+    let output = run_mock(&mock_server, &["unload", "missing-model"]);
+    assert_client_error(&output);
+    assert_eq!(stderr_text(&output), "error: mock unload failure\n");
+
+    let output = run_mock(&mock_server, &["unload", "missing-model", "--json"]);
+    assert_client_error(&output);
+    assert_eq!(stderr_text(&output), "error: mock unload failure\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_ps_command() {
+    let mock_server = MockServer::start().await;
+    let ps_body = serde_json::json!({
+        "models": [
+            {
+                "name": "alpha",
+                "pid": 101,
+                "port": 2001,
+                "engine": "llama.cpp",
+                "engine_version": "b5140",
+                "variant": "cuda",
+                "package": "llama.cpp-cuda",
+                "package_version": "2026.12.0",
+            },
+            {
+                "name": "beta",
+                "pid": 102,
+                "port": 2002,
+                "engine": "example-engine",
+                "engine_version": "1.2.3",
+                "variant": "cpu",
+                "package": "example-engine-cpu",
+                "package_version": "1.2.3",
+            },
+        ],
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ps_body.clone()))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["ps"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout_text(&output),
+        "model alpha pid=101 port=2001 engine=llama.cpp b5140 variant=cuda package=llama.cpp-cuda 2026.12.0\nmodel beta pid=102 port=2002 engine=example-engine 1.2.3 variant=cpu package=example-engine-cpu 1.2.3\n"
+    );
+    assert!(output.stderr.is_empty());
+
+    let output = run_mock(&mock_server, &["ps", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse ps json");
+    assert_eq!(value, ps_body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_ps_empty() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"models": []})))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["ps"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "no models loaded\n");
+    assert!(output.stderr.is_empty());
+
+    let output = run_mock(&mock_server, &["ps", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse ps json");
+    assert_eq!(value, serde_json::json!({"models": []}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_ps_error() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/ps"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "mock ps failure",
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["ps"]);
+    assert_client_error(&output);
+    assert_eq!(stderr_text(&output), "error: mock ps failure\n");
+
+    let output = run_mock(&mock_server, &["ps", "--json"]);
+    assert_client_error(&output);
+    assert_eq!(stderr_text(&output), "error: mock ps failure\n");
 }

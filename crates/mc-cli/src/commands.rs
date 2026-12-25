@@ -481,6 +481,76 @@ async fn remove_model_inner(name: &str, json_output: bool) -> Result<(), String>
     Ok(())
 }
 
+pub(crate) async fn load_model(name: &str, json_output: bool) -> ExitCode {
+    finish(load_model_inner(name, json_output).await)
+}
+
+async fn load_model_inner(name: &str, json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "models", name, "load"])?;
+    let response = client.post_empty(&url).await?;
+    if json_output {
+        print_json(&response)?;
+    } else {
+        let model = required_str(&response, "model")?;
+        let pid = required_u64(&response, "pid")?;
+        let port = required_u64(&response, "port")?;
+        println!("loaded model {model} (pid {pid}, port {port})");
+    }
+    Ok(())
+}
+
+pub(crate) async fn unload_model(name: &str, json_output: bool) -> ExitCode {
+    finish(unload_model_inner(name, json_output).await)
+}
+
+async fn unload_model_inner(name: &str, json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "models", name, "unload"])?;
+    let response = client.post_empty(&url).await?;
+    if json_output {
+        print_json(&response)?;
+    } else {
+        println!("unloaded model {name}");
+    }
+    Ok(())
+}
+
+pub(crate) async fn ps(json_output: bool) -> ExitCode {
+    finish(ps_inner(json_output).await)
+}
+
+async fn ps_inner(json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "ps"])?;
+    let response = client.get_json(&url).await?;
+    if json_output {
+        return print_json(&response);
+    }
+    let models = response
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `models`".to_string())?;
+    if models.is_empty() {
+        println!("no models loaded");
+        return Ok(());
+    }
+    for model in models {
+        let name = required_str(model, "name")?;
+        let pid = required_u64(model, "pid")?;
+        let port = required_u64(model, "port")?;
+        let engine = required_str(model, "engine")?;
+        let engine_version = required_str(model, "engine_version")?;
+        let variant = required_str(model, "variant")?;
+        let package = required_str(model, "package")?;
+        let package_version = required_str(model, "package_version")?;
+        println!(
+            "model {name} pid={pid} port={port} engine={engine} {engine_version} variant={variant} package={package} {package_version}"
+        );
+    }
+    Ok(())
+}
+
 async fn stream_events(
     response: reqwest::Response,
     url: &Url,
@@ -633,6 +703,13 @@ fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("invalid server response: missing string field `{key}`"))
+}
+
+fn required_u64(value: &Value, key: &str) -> Result<u64, String> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("invalid server response: missing number field `{key}`"))
 }
 
 fn nullable_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
