@@ -10,3 +10,5 @@ workspace = true
 mc-core = { path = "../mc-core" }
 toml.workspace = true
 thiserror.workspace = true
+minijinja.workspace = true
+serde.workspace = true
