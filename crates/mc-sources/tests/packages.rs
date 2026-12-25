@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use mc_core::config::parse_toml;
-use mc_core::package::PackageManifest;
-use mc_sources::packages::{PackagesError, find_installed, install_engine_package, list_installed};
+use mc_core::engine::{ConfigTemplate, DriverLifecycle, Protocol};
+use mc_core::package::{PackageKind, PackageManifest};
+use mc_sources::packages::{
+    PackagesError, find_installed, find_installed_kind, install_engine_package, install_package,
+    list_installed, remove_installed,
+};
 use semver::Version;
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
@@ -83,6 +87,54 @@ fn forgejo_package_text(
     text.push_str(&format!("asset = \"{asset}\"\n"));
     text.push_str(&format!("sha256 = \"{sha256}\"\n"));
     text
+}
+
+fn driver_package_text(
+    name: &str,
+    version: &str,
+    entrypoint: &str,
+    args: &[&str],
+    template: Option<(&str, &str)>,
+    path: &str,
+    sha256: &str,
+) -> String {
+    let mut text = String::new();
+    text.push_str("schema = 1\nkind = \"driver\"\n");
+    text.push_str(&format!("name = \"{name}\"\n"));
+    text.push_str(&format!("version = \"{version}\"\n"));
+    text.push_str(&format!("entrypoint = \"{entrypoint}\"\n"));
+    text.push_str("protocol = \"openai-http\"\n");
+    text.push_str("wraps = [{ engine = \"tiny-engine\", version = \">=0.2.0, <0.3.0\" }]\n");
+    let quoted_args: Vec<String> = args.iter().map(|arg| format!("\"{arg}\"")).collect();
+    text.push_str(&format!("args = [{}]\n", quoted_args.join(", ")));
+    text.push_str(
+        "\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 5\n",
+    );
+    if let Some((file, target)) = template {
+        text.push_str("\n[template]\n");
+        text.push_str(&format!("file = \"{file}\"\n"));
+        text.push_str(&format!("target = \"{target}\"\n"));
+    }
+    text.push_str("\n[source]\nkind = \"local\"\n");
+    text.push_str(&format!("path = \"{path}\"\n"));
+    text.push_str(&format!("sha256 = \"{sha256}\"\n"));
+    text
+}
+
+fn write_driver_artifact(registry: &Path) -> (String, String) {
+    let archive = tar_gz(&[
+        ("bin/driver", b"#!/bin/sh\necho plain\n".as_slice(), 0o755),
+        (
+            "bin/tiny-driver",
+            b"#!/bin/sh\necho driver\n".as_slice(),
+            0o755,
+        ),
+        ("bin/alt-driver", b"#!/bin/sh\necho alt\n".as_slice(), 0o755),
+    ]);
+    let sha = sha256_hex(&archive);
+    let relative = "artifacts/tiny-driver.tar.gz";
+    write_file(&registry.join(relative), &archive);
+    (relative.to_string(), sha)
 }
 
 fn write_file(path: &Path, bytes: &[u8]) {
@@ -225,12 +277,19 @@ async fn local_tar_gz_install_records_digest_and_executable() {
         .unwrap();
     assert!(!result.already_installed);
     let package = result.package;
+    assert_eq!(package.kind, PackageKind::Engine);
     assert_eq!(package.name, "tiny-engine");
     assert_eq!(package.version, Version::parse("2026.12.0").unwrap());
     assert_eq!(package.variant.as_deref(), Some("cpu"));
     assert_eq!(package.provides, package_manifest.provides);
+    assert_eq!(package.protocol, None);
+    assert!(package.wraps.is_empty());
     assert_eq!(package.entrypoint.as_deref(), Some("bin/tiny-engine"));
+    assert!(package.args.is_empty());
+    assert_eq!(package.lifecycle, DriverLifecycle::default());
+    assert_eq!(package.template_target, None);
     assert_eq!(package.digest, format!("sha256:{sha}"));
+    assert_eq!(package.read_template().unwrap(), None);
 
     let target = packages.join("engine/tiny-engine/2026.12.0");
     let entrypoint = package.entrypoint_path().unwrap();
@@ -257,8 +316,9 @@ async fn local_tar_gz_install_records_digest_and_executable() {
     let record_text = fs::read_to_string(target.join("install.json")).unwrap();
     let record: serde_json::Value = serde_json::from_str(&record_text).unwrap();
     let record_object = record.as_object().unwrap();
-    assert_eq!(record_object.len(), 7);
+    assert_eq!(record_object.len(), 13);
     assert_eq!(record["schema"], serde_json::json!(1));
+    assert_eq!(record["kind"], "engine");
     assert_eq!(record["name"], "tiny-engine");
     assert_eq!(record["version"], "2026.12.0");
     assert_eq!(record["variant"], "cpu");
@@ -266,7 +326,19 @@ async fn local_tar_gz_install_records_digest_and_executable() {
         record["provides"],
         serde_json::json!([{"engine": "tiny-engine", "version": "b5140"}])
     );
+    assert_eq!(record["protocol"], serde_json::Value::Null);
+    assert_eq!(record["wraps"], serde_json::json!([]));
     assert_eq!(record["entrypoint"], "bin/tiny-engine");
+    assert_eq!(record["args"], serde_json::json!([]));
+    assert_eq!(
+        record["lifecycle"],
+        serde_json::json!({
+            "ready_path": null,
+            "ready_timeout_secs": null,
+            "shutdown_grace_secs": null
+        })
+    );
+    assert_eq!(record["template_target"], serde_json::Value::Null);
     assert_eq!(record["digest"], format!("sha256:{sha}"));
 
     let serialized = serde_json::to_value(&package).unwrap();
@@ -276,14 +348,33 @@ async fn local_tar_gz_install_records_digest_and_executable() {
     assert_eq!(
         keys,
         vec![
+            "args",
             "digest",
             "entrypoint",
+            "kind",
+            "lifecycle",
             "name",
+            "protocol",
             "provides",
+            "template_target",
             "variant",
-            "version"
+            "version",
+            "wraps"
         ]
     );
+    assert_eq!(serialized["kind"], "engine");
+    assert_eq!(serialized["protocol"], serde_json::Value::Null);
+    assert_eq!(serialized["wraps"], serde_json::json!([]));
+    assert_eq!(serialized["args"], serde_json::json!([]));
+    assert_eq!(
+        serialized["lifecycle"],
+        serde_json::json!({
+            "ready_path": null,
+            "ready_timeout_secs": null,
+            "shutdown_grace_secs": null
+        })
+    );
+    assert_eq!(serialized["template_target"], serde_json::Value::Null);
     assert_eq!(serialized["version"], "2026.12.0");
 }
 
@@ -1417,4 +1508,862 @@ async fn list_and_find_report_invalid_installed_records() {
             "case {label}: {find_error}"
         );
     }
+}
+
+#[tokio::test]
+async fn driver_template_install_records_fields_and_reads_template() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let (relative, sha) = write_driver_artifact(&registry);
+    let template_content = "driver = \"tiny-driver\"\nport = \"{{port}}\"\n";
+    write_file(
+        &registry.join("packages/driver/tiny-driver/driver.j2"),
+        template_content.as_bytes(),
+    );
+    let text = driver_package_text(
+        "tiny-driver",
+        "0.5.0",
+        "bin/tiny-driver",
+        &["--port", "{port}"],
+        Some(("driver.j2", "driver.toml")),
+        &relative,
+        &sha,
+    );
+    let package_manifest = manifest(&text);
+    let result = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!result.already_installed);
+    let package = result.package;
+    assert_eq!(package.kind, PackageKind::Driver);
+    assert_eq!(package.name, "tiny-driver");
+    assert_eq!(package.version, Version::parse("0.5.0").unwrap());
+    assert_eq!(package.variant, None);
+    assert!(package.provides.is_empty());
+    assert_eq!(package.protocol, Some(Protocol::OpenaiHttp));
+    assert_eq!(package.wraps, package_manifest.wraps);
+    assert_eq!(package.entrypoint.as_deref(), Some("bin/tiny-driver"));
+    assert_eq!(
+        package.args,
+        vec!["--port".to_string(), "{port}".to_string()]
+    );
+    assert_eq!(package.lifecycle, package_manifest.lifecycle);
+    assert_eq!(package.lifecycle.ready_path.as_deref(), Some("/health"));
+    assert_eq!(package.lifecycle.ready_timeout_secs, Some(10));
+    assert_eq!(package.lifecycle.shutdown_grace_secs, Some(5));
+    assert_eq!(package.template_target.as_deref(), Some("driver.toml"));
+    assert_eq!(package.digest, format!("sha256:{sha}"));
+    assert_eq!(
+        package.read_template().unwrap().as_deref(),
+        Some(template_content)
+    );
+
+    let target = packages.join("driver/tiny-driver/0.5.0");
+    let entrypoint = package.entrypoint_path().unwrap();
+    assert_eq!(entrypoint, target.join("files/bin/tiny-driver"));
+    assert_eq!(
+        fs::read_to_string(&entrypoint).unwrap(),
+        "#!/bin/sh\necho driver\n"
+    );
+    assert_ne!(
+        fs::metadata(&entrypoint).unwrap().permissions().mode() & 0o111,
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("template")).unwrap(),
+        template_content
+    );
+    assert_eq!(
+        fs_entries(&target),
+        vec![
+            "files".to_string(),
+            "install.json".to_string(),
+            "template".to_string()
+        ]
+    );
+
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(target.join("install.json")).unwrap()).unwrap();
+    assert_eq!(record.as_object().unwrap().len(), 13);
+    assert_eq!(record["schema"], serde_json::json!(1));
+    assert_eq!(record["kind"], "driver");
+    assert_eq!(record["name"], "tiny-driver");
+    assert_eq!(record["version"], "0.5.0");
+    assert_eq!(record["variant"], serde_json::Value::Null);
+    assert_eq!(record["provides"], serde_json::json!([]));
+    assert_eq!(record["protocol"], "openai-http");
+    assert_eq!(
+        record["wraps"],
+        serde_json::json!([{"engine": "tiny-engine", "version": ">=0.2.0, <0.3.0"}])
+    );
+    assert_eq!(record["entrypoint"], "bin/tiny-driver");
+    assert_eq!(record["args"], serde_json::json!(["--port", "{port}"]));
+    assert_eq!(
+        record["lifecycle"],
+        serde_json::json!({
+            "ready_path": "/health",
+            "ready_timeout_secs": 10,
+            "shutdown_grace_secs": 5
+        })
+    );
+    assert_eq!(record["template_target"], "driver.toml");
+    assert_eq!(record["digest"], format!("sha256:{sha}"));
+
+    let serialized = serde_json::to_value(&package).unwrap();
+    let mut keys: Vec<&str> = serialized
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|key| key.as_str())
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "args",
+            "digest",
+            "entrypoint",
+            "kind",
+            "lifecycle",
+            "name",
+            "protocol",
+            "provides",
+            "template_target",
+            "variant",
+            "version",
+            "wraps"
+        ]
+    );
+    assert_eq!(serialized["kind"], "driver");
+    assert_eq!(serialized["protocol"], "openai-http");
+    assert_eq!(serialized["template_target"], "driver.toml");
+
+    let listed = list_installed(&packages).unwrap();
+    assert_eq!(listed, vec![package.clone()]);
+    let version = Version::parse("0.5.0").unwrap();
+    let found = find_installed_kind(&packages, PackageKind::Driver, "tiny-driver", &version)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found, package);
+    assert_eq!(
+        found.read_template().unwrap().as_deref(),
+        Some(template_content)
+    );
+    assert!(
+        find_installed_kind(&packages, PackageKind::Engine, "tiny-driver", &version)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        find_installed(&packages, "tiny-driver", &version)
+            .unwrap()
+            .is_none()
+    );
+    let error = install_engine_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PackagesError::UnsupportedKind { .. }));
+
+    let removed =
+        remove_installed(&packages, PackageKind::Driver, "tiny-driver", &version).unwrap();
+    assert_eq!(removed, package);
+    assert!(!target.exists());
+    assert!(!packages.join("driver/tiny-driver").exists());
+    assert!(packages.join("driver").exists());
+}
+
+#[tokio::test]
+async fn driver_template_already_installed_and_reinstalls_on_changes() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let (relative, sha) = write_driver_artifact(&registry);
+    let definition_dir = registry.join("packages/driver/tiny-driver");
+    let template_path = definition_dir.join("driver.j2");
+    write_file(&template_path, b"template-v1\n");
+    let make = |args: &[&str], entrypoint: &str| {
+        driver_package_text(
+            "tiny-driver",
+            "0.5.0",
+            entrypoint,
+            args,
+            Some(("driver.j2", "driver.toml")),
+            &relative,
+            &sha,
+        )
+    };
+
+    let first_manifest = manifest(&make(&["--port", "{port}"], "bin/tiny-driver"));
+    let first = install_package(&first_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!first.already_installed);
+    let first_package = first.package;
+    assert_eq!(
+        first_package.read_template().unwrap().as_deref(),
+        Some("template-v1\n")
+    );
+    let second = install_package(&first_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(second.already_installed);
+    assert_eq!(second.package, first_package);
+
+    let args_manifest = manifest(&make(&["--port", "{port}", "--verbose"], "bin/tiny-driver"));
+    let third = install_package(&args_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!third.already_installed);
+    assert_eq!(
+        third.package.args,
+        vec![
+            "--port".to_string(),
+            "{port}".to_string(),
+            "--verbose".to_string()
+        ]
+    );
+    assert_eq!(
+        third.package.read_template().unwrap().as_deref(),
+        Some("template-v1\n")
+    );
+
+    let entry_manifest = manifest(&make(&["--port", "{port}", "--verbose"], "bin/alt-driver"));
+    let fourth = install_package(&entry_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!fourth.already_installed);
+    assert_eq!(fourth.package.entrypoint.as_deref(), Some("bin/alt-driver"));
+    let entrypoint = fourth.package.entrypoint_path().unwrap();
+    assert_eq!(
+        fs::read_to_string(&entrypoint).unwrap(),
+        "#!/bin/sh\necho alt\n"
+    );
+
+    write_file(&template_path, b"template-v2\n");
+    let fifth = install_package(&entry_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!fifth.already_installed);
+    assert_eq!(
+        fifth.package.read_template().unwrap().as_deref(),
+        Some("template-v2\n")
+    );
+    assert_eq!(
+        fs::read_to_string(packages.join("driver/tiny-driver/0.5.0/template")).unwrap(),
+        "template-v2\n"
+    );
+}
+
+#[tokio::test]
+async fn driver_template_errors_preserve_existing_installation() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let (relative, sha) = write_driver_artifact(&registry);
+    let definition_dir = registry.join("packages/driver/tiny-driver");
+    let template_path = definition_dir.join("driver.j2");
+    write_file(&template_path, b"template-v1\n");
+    let make = |args: &[&str]| {
+        driver_package_text(
+            "tiny-driver",
+            "0.5.0",
+            "bin/tiny-driver",
+            args,
+            Some(("driver.j2", "driver.toml")),
+            &relative,
+            &sha,
+        )
+    };
+    let first_manifest = manifest(&make(&["--port", "{port}"]));
+    let first = install_package(&first_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!first.already_installed);
+    let first_package = first.package;
+    let target = packages.join("driver/tiny-driver/0.5.0");
+    let version = Version::parse("0.5.0").unwrap();
+
+    let changed_manifest = manifest(&make(&["--port", "{port}", "--changed"]));
+    fs::remove_file(&template_path).unwrap();
+    let error = install_package(&changed_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Source { .. }),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("template"),
+        "unexpected message: {message}"
+    );
+    let found = find_installed_kind(&packages, PackageKind::Driver, "tiny-driver", &version)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found, first_package);
+    assert_eq!(
+        fs::read_to_string(target.join("template")).unwrap(),
+        "template-v1\n"
+    );
+
+    let outside = temp.path().join("outside.j2");
+    write_file(&outside, b"outside-template\n");
+    std::os::unix::fs::symlink(&outside, &template_path).unwrap();
+    let error = install_package(&changed_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Source { .. }),
+        "unexpected error: {message}"
+    );
+    assert!(message.contains("escapes"), "unexpected message: {message}");
+    let found = find_installed_kind(&packages, PackageKind::Driver, "tiny-driver", &version)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found, first_package);
+    assert_eq!(
+        fs::read_to_string(target.join("template")).unwrap(),
+        "template-v1\n"
+    );
+    assert_eq!(
+        fs_entries(&packages.join("driver/tiny-driver")),
+        vec!["0.5.0".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn driver_template_source_errors_are_source_errors() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let (relative, sha) = write_driver_artifact(&registry);
+    let definition_dir = registry.join("packages/driver/tiny-driver");
+    fs::create_dir_all(&definition_dir).unwrap();
+    let template_path = definition_dir.join("driver.j2");
+    let package_manifest = manifest(&driver_package_text(
+        "tiny-driver",
+        "0.1.0",
+        "bin/tiny-driver",
+        &["--x"],
+        Some(("driver.j2", "driver.toml")),
+        &relative,
+        &sha,
+    ));
+    let target = packages.join("driver/tiny-driver/0.1.0");
+
+    let error = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Source { .. }),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("template"),
+        "unexpected message: {message}"
+    );
+    assert!(!target.exists());
+    assert!(!packages.exists());
+
+    write_file(&template_path, &[0xff, 0xfe, 0xfd]);
+    let error = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Source { .. }),
+        "unexpected error: {message}"
+    );
+    assert!(message.contains("UTF-8"), "unexpected message: {message}");
+    assert!(!target.exists());
+    assert!(!packages.exists());
+
+    fs::remove_file(&template_path).unwrap();
+    fs::create_dir(&template_path).unwrap();
+    let error = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Source { .. }),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("regular file"),
+        "unexpected message: {message}"
+    );
+    assert!(!target.exists());
+    assert!(!packages.exists());
+    fs::remove_dir(&template_path).unwrap();
+
+    let outside = temp.path().join("outside.j2");
+    write_file(&outside, b"outside-template\n");
+    std::os::unix::fs::symlink(&outside, &template_path).unwrap();
+    let error = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Source { .. }),
+        "unexpected error: {message}"
+    );
+    assert!(message.contains("escapes"), "unexpected message: {message}");
+    assert!(!target.exists());
+    assert!(!packages.exists());
+
+    fs::remove_file(&template_path).unwrap();
+    fs::remove_dir_all(&definition_dir).unwrap();
+    let error = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Source { .. }),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("definition directory"),
+        "unexpected message: {message}"
+    );
+    assert!(!target.exists());
+    assert!(!packages.exists());
+}
+
+#[tokio::test]
+async fn read_template_reports_missing_non_regular_and_invalid_utf8() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let (relative, sha) = write_driver_artifact(&registry);
+    write_file(
+        &registry.join("packages/driver/tiny-driver/driver.j2"),
+        b"template-v1\n",
+    );
+    let package_manifest = manifest(&driver_package_text(
+        "tiny-driver",
+        "0.5.0",
+        "bin/tiny-driver",
+        &["--port", "{port}"],
+        Some(("driver.j2", "driver.toml")),
+        &relative,
+        &sha,
+    ));
+    let package = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap()
+        .package;
+    let template_path = packages.join("driver/tiny-driver/0.5.0/template");
+    assert_eq!(
+        package.read_template().unwrap().as_deref(),
+        Some("template-v1\n")
+    );
+
+    fs::remove_file(&template_path).unwrap();
+    let error = package.read_template().unwrap_err();
+    assert!(
+        matches!(&error, PackagesError::InvalidInstalled { name, .. } if name == "tiny-driver"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.to_string().contains("template"),
+        "unexpected message: {error}"
+    );
+
+    write_file(&template_path, &[0xff, 0xfe]);
+    let error = package.read_template().unwrap_err();
+    assert!(
+        matches!(&error, PackagesError::InvalidInstalled { name, .. } if name == "tiny-driver"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.to_string().contains("UTF-8"),
+        "unexpected message: {error}"
+    );
+
+    fs::remove_file(&template_path).unwrap();
+    fs::create_dir(&template_path).unwrap();
+    let error = package.read_template().unwrap_err();
+    assert!(
+        matches!(&error, PackagesError::InvalidInstalled { name, .. } if name == "tiny-driver"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.to_string().contains("regular file"),
+        "unexpected message: {error}"
+    );
+    fs::remove_dir(&template_path).unwrap();
+
+    let outside = temp.path().join("outside-template");
+    write_file(&outside, b"outside-template\n");
+    std::os::unix::fs::symlink(&outside, &template_path).unwrap();
+    let error = package.read_template().unwrap_err();
+    assert!(
+        matches!(&error, PackagesError::InvalidInstalled { name, .. } if name == "tiny-driver"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.to_string().contains("regular file"),
+        "unexpected message: {error}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_engine_record_is_readable_and_kind_conflict_rejected() {
+    let temp = tempdir().unwrap();
+    let packages = temp.path().join("packages");
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let version = Version::parse("1.0.0").unwrap();
+    let write_legacy = |name: &str, extra: Option<(&str, &str)>| {
+        let dir = packages.join("engine").join(name).join("1.0.0");
+        fs::create_dir_all(dir.join("files/bin")).unwrap();
+        fs::write(dir.join("files/bin/engine"), b"engine").unwrap();
+        let mut record = serde_json::json!({
+            "schema": 1,
+            "name": name,
+            "version": "1.0.0",
+            "variant": "cpu",
+            "provides": [{"engine": "tiny-engine", "version": "b5140"}],
+            "entrypoint": "bin/engine",
+            "digest": digest.clone(),
+        });
+        if let Some((key, value)) = extra {
+            record
+                .as_object_mut()
+                .unwrap()
+                .insert(key.to_string(), serde_json::json!(value));
+        }
+        write_file(&dir.join("install.json"), record.to_string().as_bytes());
+    };
+    write_legacy("legacy-engine", None);
+    let listed = list_installed(&packages).unwrap();
+    assert_eq!(listed.len(), 1);
+    let package = listed[0].clone();
+    assert_eq!(package.kind, PackageKind::Engine);
+    assert_eq!(package.name, "legacy-engine");
+    assert_eq!(package.version, version);
+    assert_eq!(package.variant.as_deref(), Some("cpu"));
+    assert_eq!(package.provides.len(), 1);
+    assert_eq!(package.protocol, None);
+    assert!(package.wraps.is_empty());
+    assert_eq!(package.entrypoint.as_deref(), Some("bin/engine"));
+    assert!(package.args.is_empty());
+    assert_eq!(package.lifecycle, DriverLifecycle::default());
+    assert_eq!(package.template_target, None);
+    assert_eq!(package.digest, digest);
+    assert_eq!(package.read_template().unwrap(), None);
+    assert!(package.entrypoint_path().unwrap().is_file());
+    let found = find_installed_kind(&packages, PackageKind::Engine, "legacy-engine", &version)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found, package);
+    assert_eq!(
+        find_installed(&packages, "legacy-engine", &version)
+            .unwrap()
+            .unwrap(),
+        package
+    );
+    assert!(
+        find_installed_kind(&packages, PackageKind::Driver, "legacy-engine", &version)
+            .unwrap()
+            .is_none()
+    );
+
+    write_legacy("conflict-engine", Some(("kind", "driver")));
+    let error = list_installed(&packages).unwrap_err();
+    assert!(
+        matches!(&error, PackagesError::InvalidInstalled { name, .. } if name == "conflict-engine"),
+        "unexpected error: {error}"
+    );
+    let error = find_installed(&packages, "conflict-engine", &version).unwrap_err();
+    assert!(
+        matches!(&error, PackagesError::InvalidInstalled { name, .. } if name == "conflict-engine"),
+        "unexpected error: {error}"
+    );
+    let error = find_installed_kind(&packages, PackageKind::Engine, "conflict-engine", &version)
+        .unwrap_err();
+    assert!(matches!(error, PackagesError::InvalidInstalled { .. }));
+
+    let driver_dir = packages.join("driver/sneaky/1.0.0");
+    fs::create_dir_all(driver_dir.join("files/bin")).unwrap();
+    fs::write(driver_dir.join("files/bin/engine"), b"engine").unwrap();
+    let record = serde_json::json!({
+        "schema": 1,
+        "kind": "engine",
+        "name": "sneaky",
+        "version": "1.0.0",
+        "variant": null,
+        "provides": [],
+        "protocol": "openai-http",
+        "wraps": [{"engine": "tiny-engine", "version": ">=0.2.0"}],
+        "entrypoint": "bin/engine",
+        "digest": digest.clone(),
+    });
+    write_file(
+        &driver_dir.join("install.json"),
+        record.to_string().as_bytes(),
+    );
+    let error = find_installed_kind(
+        &packages,
+        PackageKind::Driver,
+        "sneaky",
+        &Version::parse("1.0.0").unwrap(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, PackagesError::InvalidInstalled { .. }));
+}
+
+#[tokio::test]
+async fn remove_installed_removes_package_parent_and_guards() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let archive = tar_gz(&[("bin/tiny-engine", b"engine".as_slice(), 0o755)]);
+    let sha = sha256_hex(&archive);
+    let relative = "artifacts/tiny-engine.tar.gz";
+    write_file(&registry.join(relative), &archive);
+    for version_text in ["1.0.0", "2.0.0"] {
+        let text = local_package_text(
+            "tiny-engine",
+            version_text,
+            Some("bin/tiny-engine"),
+            relative,
+            Some(&sha),
+        );
+        install_engine_package(&manifest(&text), &registry, &packages)
+            .await
+            .unwrap();
+    }
+    let version = Version::parse("1.0.0").unwrap();
+    let removed =
+        remove_installed(&packages, PackageKind::Engine, "tiny-engine", &version).unwrap();
+    assert_eq!(removed.kind, PackageKind::Engine);
+    assert_eq!(removed.name, "tiny-engine");
+    assert_eq!(removed.version, version);
+    assert!(!packages.join("engine/tiny-engine/1.0.0").exists());
+    let remaining = list_installed(&packages).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].version, Version::parse("2.0.0").unwrap());
+    assert!(packages.join("engine/tiny-engine/2.0.0").exists());
+
+    let version_two = Version::parse("2.0.0").unwrap();
+    let removed_two =
+        remove_installed(&packages, PackageKind::Engine, "tiny-engine", &version_two).unwrap();
+    assert_eq!(removed_two.version, version_two);
+    assert!(!packages.join("engine/tiny-engine").exists());
+    assert!(packages.join("engine").exists());
+    assert!(packages.exists());
+
+    let error =
+        remove_installed(&packages, PackageKind::Engine, "tiny-engine", &version).unwrap_err();
+    match error {
+        PackagesError::NotInstalled {
+            kind,
+            name,
+            version: error_version,
+        } => {
+            assert_eq!(kind, "engine");
+            assert_eq!(name, "tiny-engine");
+            assert_eq!(error_version, "1.0.0");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let error = remove_installed(&packages, PackageKind::Engine, "../x", &version).unwrap_err();
+    assert!(
+        matches!(&error, PackagesError::NotInstalled { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(!packages.join("x").exists());
+
+    let broken = packages.join("engine/broken/1.0.0");
+    fs::create_dir_all(broken.join("files/bin")).unwrap();
+    fs::write(broken.join("install.json"), "not json").unwrap();
+    let error = remove_installed(&packages, PackageKind::Engine, "broken", &version).unwrap_err();
+    assert!(
+        matches!(&error, PackagesError::InvalidInstalled { name, .. } if name == "broken"),
+        "unexpected error: {error}"
+    );
+    assert!(broken.exists());
+
+    let outside = temp.path().join("outside-package");
+    fs::create_dir_all(outside.join("1.0.0/files/bin")).unwrap();
+    fs::write(outside.join("1.0.0/files/bin/engine"), b"engine").unwrap();
+    let record = serde_json::json!({
+        "schema": 1,
+        "kind": "engine",
+        "name": "linked",
+        "version": "1.0.0",
+        "variant": "cpu",
+        "provides": [{"engine": "tiny-engine", "version": "b5140"}],
+        "entrypoint": "bin/engine",
+        "digest": format!("sha256:{}", "a".repeat(64)),
+    });
+    write_file(
+        &outside.join("1.0.0/install.json"),
+        record.to_string().as_bytes(),
+    );
+    std::os::unix::fs::symlink(&outside, packages.join("engine/linked")).unwrap();
+    let error = remove_installed(
+        &packages,
+        PackageKind::Engine,
+        "linked",
+        &Version::parse("1.0.0").unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, PackagesError::NotInstalled { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(outside.join("1.0.0/files/bin/engine").exists());
+    assert!(outside.join("1.0.0/install.json").exists());
+}
+
+#[tokio::test]
+async fn list_installed_sorts_driver_before_engine() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let engine_archive = tar_gz(&[("bin/engine", b"engine".as_slice(), 0o755)]);
+    let engine_sha = sha256_hex(&engine_archive);
+    let engine_relative = "artifacts/engine.tar.gz";
+    write_file(&registry.join(engine_relative), &engine_archive);
+    let (driver_relative, driver_sha) = write_driver_artifact(&registry);
+    for (name, version) in [
+        ("zeta-engine", "1.0.0"),
+        ("alpha-engine", "2.0.0"),
+        ("alpha-engine", "1.0.0"),
+    ] {
+        let text = local_package_text(
+            name,
+            version,
+            Some("bin/engine"),
+            engine_relative,
+            Some(&engine_sha),
+        );
+        install_engine_package(&manifest(&text), &registry, &packages)
+            .await
+            .unwrap();
+    }
+    for (name, version) in [
+        ("zeta-driver", "1.0.0"),
+        ("alpha-driver", "2.0.0"),
+        ("alpha-driver", "1.0.0"),
+    ] {
+        let text = driver_package_text(
+            name,
+            version,
+            "bin/driver",
+            &["--flag"],
+            None,
+            &driver_relative,
+            &driver_sha,
+        );
+        install_package(&manifest(&text), &registry, &packages)
+            .await
+            .unwrap();
+    }
+    let installed = list_installed(&packages).unwrap();
+    let summary: Vec<(&str, &str, String)> = installed
+        .iter()
+        .map(|package| {
+            (
+                package.kind.as_str(),
+                package.name.as_str(),
+                package.version.to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("driver", "alpha-driver", "1.0.0".to_string()),
+            ("driver", "alpha-driver", "2.0.0".to_string()),
+            ("driver", "zeta-driver", "1.0.0".to_string()),
+            ("engine", "alpha-engine", "1.0.0".to_string()),
+            ("engine", "alpha-engine", "2.0.0".to_string()),
+            ("engine", "zeta-engine", "1.0.0".to_string()),
+        ]
+    );
+    for package in &installed {
+        assert!(package.entrypoint_path().unwrap().is_file());
+    }
+    let driver_version = Version::parse("1.0.0").unwrap();
+    assert!(
+        find_installed(&packages, "alpha-driver", &driver_version)
+            .unwrap()
+            .is_none()
+    );
+    let found_driver = find_installed_kind(
+        &packages,
+        PackageKind::Driver,
+        "alpha-driver",
+        &driver_version,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(found_driver.kind, PackageKind::Driver);
+    assert_eq!(found_driver.template_target, None);
+    assert_eq!(found_driver.read_template().unwrap(), None);
+    let driver_target = packages.join("driver/alpha-driver/1.0.0");
+    assert_eq!(
+        fs_entries(&driver_target),
+        vec!["files".to_string(), "install.json".to_string()]
+    );
+    let engine_version = Version::parse("1.0.0").unwrap();
+    let found_engine = find_installed(&packages, "alpha-engine", &engine_version)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found_engine.kind, PackageKind::Engine);
+    assert!(
+        find_installed_kind(
+            &packages,
+            PackageKind::Driver,
+            "alpha-engine",
+            &engine_version
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn engine_package_template_is_defensively_rejected() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let archive = tar_gz(&[("bin/engine", b"engine".as_slice(), 0o755)]);
+    let sha = sha256_hex(&archive);
+    let relative = "artifacts/engine.tar.gz";
+    write_file(&registry.join(relative), &archive);
+    let mut package_manifest = manifest(&local_package_text(
+        "tiny-engine",
+        "1.0.0",
+        Some("bin/engine"),
+        relative,
+        Some(&sha),
+    ));
+    package_manifest.template = Some(ConfigTemplate {
+        file: "engine.j2".to_string(),
+        target: "engine.toml".to_string(),
+    });
+    let error = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Source { .. }),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("config template"),
+        "unexpected message: {message}"
+    );
+    assert!(!packages.join("engine/tiny-engine/1.0.0").exists());
+    let error = install_engine_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PackagesError::Source { .. }));
+    assert!(!packages.exists());
 }

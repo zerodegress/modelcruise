@@ -7,7 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
-use mc_core::package::{PackageKind, PackageManifest, PackageSourceKind, Provide};
+use mc_core::engine::{DriverLifecycle, Protocol};
+use mc_core::package::{PackageKind, PackageManifest, PackageSourceKind, Provide, Wrap};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,17 +17,53 @@ use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InstalledPackage {
+    pub kind: PackageKind,
     pub name: String,
     pub version: Version,
     pub variant: Option<String>,
     pub provides: Vec<Provide>,
+    pub protocol: Option<Protocol>,
+    pub wraps: Vec<Wrap>,
     pub entrypoint: Option<String>,
+    pub args: Vec<String>,
+    pub lifecycle: DriverLifecycle,
+    pub template_target: Option<String>,
     pub digest: String,
     #[serde(skip)]
     files_root: PathBuf,
+    #[serde(skip)]
+    package_root: PathBuf,
 }
 
 impl InstalledPackage {
+    pub fn read_template(&self) -> Result<Option<String>, PackagesError> {
+        let Some(target) = self.template_target.as_deref() else {
+            return Ok(None);
+        };
+        let path = self.package_root.join("template");
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|error| PackagesError::InvalidInstalled {
+                name: self.name.clone(),
+                message: format!("template for target `{target}` is missing: {error}"),
+            })?;
+        if !metadata.is_file() {
+            return Err(PackagesError::InvalidInstalled {
+                name: self.name.clone(),
+                message: format!("template for target `{target}` is not a regular file"),
+            });
+        }
+        let bytes = fs::read(&path).map_err(|error| PackagesError::InvalidInstalled {
+            name: self.name.clone(),
+            message: format!("failed to read template for target `{target}`: {error}"),
+        })?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| PackagesError::InvalidInstalled {
+                name: self.name.clone(),
+                message: format!("template for target `{target}` is not valid UTF-8: {error}"),
+            })
+    }
+
     pub fn entrypoint_path(&self) -> Result<PathBuf, PackagesError> {
         let entrypoint =
             self.entrypoint
@@ -86,10 +123,16 @@ pub struct InstallResult {
     pub already_installed: bool,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PackagesError {
     #[error("package `{name}` is a {kind} package; only engine packages can be installed")]
     UnsupportedKind { name: String, kind: String },
+    #[error("package `{name}` {version} ({kind}) is not installed")]
+    NotInstalled {
+        kind: String,
+        name: String,
+        version: String,
+    },
     #[error("package `{name}` has no entrypoint")]
     MissingEntrypoint { name: String },
     #[error("invalid package source: {message}")]
@@ -110,15 +153,27 @@ pub enum PackagesError {
     Io { message: String },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstallRecord {
     schema: u32,
+    #[serde(default)]
+    kind: Option<PackageKind>,
     name: String,
     version: String,
     variant: Option<String>,
     provides: Vec<Provide>,
+    #[serde(default)]
+    protocol: Option<Protocol>,
+    #[serde(default)]
+    wraps: Vec<Wrap>,
     entrypoint: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    lifecycle: DriverLifecycle,
+    #[serde(default)]
+    template_target: Option<String>,
     digest: String,
 }
 
@@ -150,6 +205,11 @@ impl ArtifactLocation {
     }
 }
 
+struct TemplateSource {
+    target: String,
+    content: String,
+}
+
 pub async fn install_engine_package(
     package: &PackageManifest,
     registry_root: &Path,
@@ -159,6 +219,22 @@ pub async fn install_engine_package(
         return Err(PackagesError::UnsupportedKind {
             name: package.name.clone(),
             kind: package.kind.as_str().to_string(),
+        });
+    }
+    install_package(package, registry_root, packages_dir).await
+}
+
+pub async fn install_package(
+    package: &PackageManifest,
+    registry_root: &Path,
+    packages_dir: &Path,
+) -> Result<InstallResult, PackagesError> {
+    if package.kind == PackageKind::Engine && package.template.is_some() {
+        return Err(PackagesError::Source {
+            message: format!(
+                "engine package `{}` must not define a config template",
+                package.name
+            ),
         });
     }
     if !is_safe_component(&package.name) {
@@ -185,8 +261,10 @@ pub async fn install_engine_package(
                 package.name
             ),
         })?;
+    let template_source = load_template_source(package, registry_root)?;
+    let template_target = template_source.as_ref().map(|source| source.target.clone());
     let target = packages_dir
-        .join("engine")
+        .join(package.kind.as_str())
         .join(&package.name)
         .join(package.version.to_string());
     let parent = target
@@ -199,10 +277,22 @@ pub async fn install_engine_package(
         })?
         .to_path_buf();
     if target.join("install.json").exists() {
-        if let Ok(installed) = load_installed_at(&target, &package.name, &package.version)
+        let template_matches = match &template_source {
+            Some(source) => template_file_matches(&target, &source.content),
+            None => true,
+        };
+        if let Ok(installed) =
+            load_installed_at(&target, package.kind, &package.name, &package.version)
+            && installed.kind == package.kind
             && installed.variant == package.variant
             && installed.provides == package.provides
+            && installed.protocol == package.protocol
+            && installed.wraps == package.wraps
             && installed.entrypoint == package.entrypoint
+            && installed.args == package.args
+            && installed.lifecycle == package.lifecycle
+            && installed.template_target == template_target
+            && template_matches
         {
             return Ok(InstallResult {
                 package: installed,
@@ -290,14 +380,26 @@ pub async fn install_engine_package(
     fs::set_permissions(&entrypoint_canonical, permissions).map_err(|error| PackagesError::Io {
         message: format!("failed to mark entrypoint executable: {error}"),
     })?;
+    if let Some(source) = &template_source {
+        mc_store::write_atomic(&staging.path().join("template"), source.content.as_bytes())
+            .map_err(|error| PackagesError::Io {
+                message: format!("failed to write package template: {error}"),
+            })?;
+    }
     let digest = format!("sha256:{actual_sha}");
     let record = InstallRecord {
         schema: 1,
+        kind: Some(package.kind),
         name: package.name.clone(),
         version: package.version.to_string(),
         variant: package.variant.clone(),
         provides: package.provides.clone(),
+        protocol: package.protocol,
+        wraps: package.wraps.clone(),
         entrypoint: package.entrypoint.clone(),
+        args: package.args.clone(),
+        lifecycle: package.lifecycle.clone(),
+        template_target: template_target.clone(),
         digest: digest.clone(),
     };
     let record_bytes = serde_json::to_vec_pretty(&record).map_err(|error| PackagesError::Io {
@@ -320,14 +422,22 @@ pub async fn install_engine_package(
         });
     }
     let files_root = target.join("files");
+    let package_root = target.clone();
     let installed = InstalledPackage {
+        kind: package.kind,
         name: package.name.clone(),
         version: package.version.clone(),
         variant: package.variant.clone(),
         provides: package.provides.clone(),
+        protocol: package.protocol,
+        wraps: package.wraps.clone(),
         entrypoint: package.entrypoint.clone(),
+        args: package.args.clone(),
+        lifecycle: package.lifecycle.clone(),
+        template_target,
         digest,
         files_root,
+        package_root,
     };
     Ok(InstallResult {
         package: installed,
@@ -336,61 +446,76 @@ pub async fn install_engine_package(
 }
 
 pub fn list_installed(packages_dir: &Path) -> Result<Vec<InstalledPackage>, PackagesError> {
-    let engine_dir = packages_dir.join("engine");
-    let names = match fs::read_dir(&engine_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(PackagesError::Io {
-                message: format!("failed to read installed packages: {error}"),
-            });
-        }
-    };
     let mut installed = Vec::new();
-    for name_entry in names {
-        let name_entry = name_entry.map_err(|error| PackagesError::Io {
-            message: format!("failed to read installed packages: {error}"),
-        })?;
-        let name_path = name_entry.path();
-        if !name_path.is_dir() {
-            continue;
-        }
-        let package_name = name_entry.file_name().to_string_lossy().into_owned();
-        if package_name.starts_with('.') {
-            continue;
-        }
-        let versions = fs::read_dir(&name_path).map_err(|error| PackagesError::Io {
-            message: format!("failed to read installed packages: {error}"),
-        })?;
-        for version_entry in versions {
-            let version_entry = version_entry.map_err(|error| PackagesError::Io {
+    for kind in [PackageKind::Engine, PackageKind::Driver] {
+        let kind_dir = packages_dir.join(kind.as_str());
+        let names = match fs::read_dir(&kind_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(PackagesError::Io {
+                    message: format!("failed to read installed packages: {error}"),
+                });
+            }
+        };
+        for name_entry in names {
+            let name_entry = name_entry.map_err(|error| PackagesError::Io {
                 message: format!("failed to read installed packages: {error}"),
             })?;
-            let version_path = version_entry.path();
-            if !version_path.is_dir() {
+            let name_path = name_entry.path();
+            if !name_path.is_dir() {
                 continue;
             }
-            let version_name = version_entry.file_name().to_string_lossy().into_owned();
-            if version_name.starts_with('.') {
+            let package_name = name_entry.file_name().to_string_lossy().into_owned();
+            if package_name.starts_with('.') {
                 continue;
             }
-            if !version_path.join("install.json").exists() {
-                continue;
-            }
-            let version =
-                Version::parse(&version_name).map_err(|error| PackagesError::InvalidInstalled {
-                    name: package_name.clone(),
-                    message: format!("invalid version directory `{version_name}`: {error}"),
+            let versions = fs::read_dir(&name_path).map_err(|error| PackagesError::Io {
+                message: format!("failed to read installed packages: {error}"),
+            })?;
+            for version_entry in versions {
+                let version_entry = version_entry.map_err(|error| PackagesError::Io {
+                    message: format!("failed to read installed packages: {error}"),
                 })?;
-            installed.push(load_installed_at(&version_path, &package_name, &version)?);
+                let version_path = version_entry.path();
+                if !version_path.is_dir() {
+                    continue;
+                }
+                let version_name = version_entry.file_name().to_string_lossy().into_owned();
+                if version_name.starts_with('.') {
+                    continue;
+                }
+                if !version_path.join("install.json").exists() {
+                    continue;
+                }
+                let version = Version::parse(&version_name).map_err(|error| {
+                    PackagesError::InvalidInstalled {
+                        name: package_name.clone(),
+                        message: format!("invalid version directory {version_name}: {error}"),
+                    }
+                })?;
+                installed.push(load_installed_at(
+                    &version_path,
+                    kind,
+                    &package_name,
+                    &version,
+                )?);
+            }
         }
     }
-    installed.sort_by_key(|package| (package.name.clone(), package.version.clone()));
+    installed.sort_by_key(|package| {
+        (
+            package.kind.as_str(),
+            package.name.clone(),
+            package.version.clone(),
+        )
+    });
     Ok(installed)
 }
 
-pub fn find_installed(
+pub fn find_installed_kind(
     packages_dir: &Path,
+    kind: PackageKind,
     name: &str,
     version: &Version,
 ) -> Result<Option<InstalledPackage>, PackagesError> {
@@ -398,17 +523,58 @@ pub fn find_installed(
         return Ok(None);
     }
     let dir = packages_dir
-        .join("engine")
+        .join(kind.as_str())
         .join(name)
         .join(version.to_string());
     if !dir.join("install.json").exists() {
         return Ok(None);
     }
-    load_installed_at(&dir, name, version).map(Some)
+    load_installed_at(&dir, kind, name, version).map(Some)
+}
+
+pub fn find_installed(
+    packages_dir: &Path,
+    name: &str,
+    version: &Version,
+) -> Result<Option<InstalledPackage>, PackagesError> {
+    find_installed_kind(packages_dir, PackageKind::Engine, name, version)
+}
+
+pub fn remove_installed(
+    packages_dir: &Path,
+    kind: PackageKind,
+    name: &str,
+    version: &Version,
+) -> Result<InstalledPackage, PackagesError> {
+    let not_installed = || PackagesError::NotInstalled {
+        kind: kind.as_str().to_string(),
+        name: name.to_string(),
+        version: version.to_string(),
+    };
+    if !is_safe_component(name) {
+        return Err(not_installed());
+    }
+    let relative = Path::new(kind.as_str())
+        .join(name)
+        .join(version.to_string());
+    if path_contains_symlink(packages_dir, &relative)? {
+        return Err(not_installed());
+    }
+    let dir = packages_dir.join(&relative);
+    if !dir.join("install.json").exists() {
+        return Err(not_installed());
+    }
+    let installed = load_installed_at(&dir, kind, name, version)?;
+    remove_path(&dir)?;
+    if let Some(parent) = dir.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+    Ok(installed)
 }
 
 fn load_installed_at(
     dir: &Path,
+    expected_kind: PackageKind,
     expected_name: &str,
     expected_version: &Version,
 ) -> Result<InstalledPackage, PackagesError> {
@@ -425,6 +591,14 @@ fn load_installed_at(
         return Err(invalid(format!(
             "unsupported install schema {}",
             record.schema
+        )));
+    }
+    let kind = record.kind.unwrap_or(expected_kind);
+    if kind != expected_kind {
+        return Err(invalid(format!(
+            "installed kind {} does not match directory kind {}",
+            kind.as_str(),
+            expected_kind.as_str()
         )));
     }
     let version = Version::parse(&record.version)
@@ -458,6 +632,31 @@ fn load_installed_at(
     {
         return Err(invalid("variant must not be blank".to_string()));
     }
+    if record.args.iter().any(|arg| arg.trim().is_empty()) {
+        return Err(invalid("args entries must not be blank".to_string()));
+    }
+    if record
+        .lifecycle
+        .ready_path
+        .as_deref()
+        .is_some_and(|path| path.trim().is_empty())
+    {
+        return Err(invalid(
+            "lifecycle ready_path must not be blank".to_string(),
+        ));
+    }
+    if record.lifecycle.ready_timeout_secs == Some(0)
+        || record.lifecycle.shutdown_grace_secs == Some(0)
+    {
+        return Err(invalid(
+            "lifecycle timeouts must be greater than 0".to_string(),
+        ));
+    }
+    if let Some(target) = record.template_target.as_deref()
+        && !is_safe_component(target)
+    {
+        return Err(invalid(format!("invalid template target {target}")));
+    }
     let entrypoint = record
         .entrypoint
         .clone()
@@ -471,14 +670,22 @@ fn load_installed_at(
     if !files_root.join(&relative).is_file() {
         return Err(invalid(format!("entrypoint `{entrypoint}` is missing")));
     }
+    let package_root = dir.to_path_buf();
     Ok(InstalledPackage {
+        kind,
         name: record.name,
         version,
         variant: record.variant,
         provides: record.provides,
+        protocol: record.protocol,
+        wraps: record.wraps,
         entrypoint: record.entrypoint,
+        args: record.args,
+        lifecycle: record.lifecycle,
+        template_target: record.template_target,
         digest: record.digest,
         files_root,
+        package_root,
     })
 }
 
@@ -490,6 +697,26 @@ fn is_valid_digest(value: &str) -> bool {
 
 fn is_safe_component(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains('/') && !name.contains('\\')
+}
+
+fn path_contains_symlink(base: &Path, relative: &Path) -> Result<bool, PackagesError> {
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        if let Component::Normal(part) = component {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => return Ok(true),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => {
+                    return Err(PackagesError::Io {
+                        message: format!("failed to inspect installed package path: {error}"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn remove_path(path: &Path) -> Result<(), PackagesError> {
@@ -1217,6 +1444,123 @@ fn archive_kind(name: &str) -> Option<ArchiveKind> {
         Some(ArchiveKind::Zip)
     } else {
         None
+    }
+}
+
+fn load_template_source(
+    package: &PackageManifest,
+    registry_root: &Path,
+) -> Result<Option<TemplateSource>, PackagesError> {
+    let Some(template) = package.template.as_ref() else {
+        return Ok(None);
+    };
+    if !is_safe_component(&template.target) {
+        return Err(PackagesError::Source {
+            message: format!(
+                "invalid template target `{}` for package `{}`",
+                template.target, package.name
+            ),
+        });
+    }
+    let relative = safe_relative_path(&template.file).map_err(|message| PackagesError::Source {
+        message: format!(
+            "invalid template file `{}` for package `{}`: {message}",
+            template.file, package.name
+        ),
+    })?;
+    let registry_canonical =
+        fs::canonicalize(registry_root).map_err(|error| PackagesError::Source {
+            message: format!("package registry root is not accessible: {error}"),
+        })?;
+    let definition_dir = registry_root
+        .join("packages")
+        .join(package.kind.as_str())
+        .join(&package.name);
+    let definition_canonical =
+        fs::canonicalize(&definition_dir).map_err(|error| PackagesError::Source {
+            message: format!(
+                "package definition directory for `{}` is not accessible: {error}",
+                package.name
+            ),
+        })?;
+    if !definition_canonical.starts_with(&registry_canonical) {
+        return Err(PackagesError::Source {
+            message: format!(
+                "package definition directory for `{}` escapes the registry root",
+                package.name
+            ),
+        });
+    }
+    let definition_metadata =
+        fs::metadata(&definition_canonical).map_err(|error| PackagesError::Source {
+            message: format!(
+                "package definition directory for `{}` is not accessible: {error}",
+                package.name
+            ),
+        })?;
+    if !definition_metadata.is_dir() {
+        return Err(PackagesError::Source {
+            message: format!(
+                "package definition directory for `{}` is not a directory",
+                package.name
+            ),
+        });
+    }
+    let source_path = definition_dir.join(&relative);
+    let source_canonical =
+        fs::canonicalize(&source_path).map_err(|error| PackagesError::Source {
+            message: format!(
+                "template file `{}` for package `{}` is not accessible: {error}",
+                template.file, package.name
+            ),
+        })?;
+    if !source_canonical.starts_with(&definition_canonical) {
+        return Err(PackagesError::Source {
+            message: format!(
+                "template file `{}` for package `{}` escapes the package definition directory",
+                template.file, package.name
+            ),
+        });
+    }
+    let metadata = fs::metadata(&source_canonical).map_err(|error| PackagesError::Source {
+        message: format!(
+            "template file `{}` for package `{}` is not accessible: {error}",
+            template.file, package.name
+        ),
+    })?;
+    if !metadata.is_file() {
+        return Err(PackagesError::Source {
+            message: format!(
+                "template file `{}` for package `{}` is not a regular file",
+                template.file, package.name
+            ),
+        });
+    }
+    let bytes = fs::read(&source_canonical).map_err(|error| PackagesError::Source {
+        message: format!(
+            "template file `{}` for package `{}` is not readable: {error}",
+            template.file, package.name
+        ),
+    })?;
+    let content = String::from_utf8(bytes).map_err(|error| PackagesError::Source {
+        message: format!(
+            "template file `{}` for package `{}` is not valid UTF-8: {error}",
+            template.file, package.name
+        ),
+    })?;
+    Ok(Some(TemplateSource {
+        target: template.target.clone(),
+        content,
+    }))
+}
+
+fn template_file_matches(package_dir: &Path, expected: &str) -> bool {
+    let path = package_dir.join("template");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => fs::read(&path)
+            .map(|bytes| bytes == expected.as_bytes())
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
