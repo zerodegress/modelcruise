@@ -4,16 +4,19 @@ ModelCruise 是用 Rust、axum 和 tokio 编写的多引擎模型运行时。模
 
 ## 状态
 
-M1 竖切阶段。当前仅具备以下能力：
+M2 竖切阶段。当前仅具备以下能力：
 
 - 统一的模型源 URI：`hf://`、`ms://`、`https://` 和 `file:///`。
 - Git registry 源。
-- 引擎包的安装与列表。
+- 外部 driver 与引擎包管理：`mc engine install/list/show`、`mc driver install/list/show` 和 `mc package list/remove`。
 - 模型拉取（含锁定）、列表、查看、创建与删除。
-- llama.cpp 引擎运行时（load、unload、ps、run）与带 SSE 的聊天补全。
+- 受监督的 driver 与引擎进程，卸载、失败或关闭时清理，通过 `mc run`、`mc load`、`mc unload` 和 `mc ps` 管理。
+- 引擎定义和 driver 包声明的配置模板，在运行时渲染并通过 `{config}` 占位符传给命令。
+- `mc load`、`mc ps` 和 `mc pull` 输出中的 driver 信息。
+- 带 SSE 的聊天补全，以及按模型生效的 `max_in_flight` 限制，达到上限时返回 HTTP 429。
 - `/api/v1` 下的管理 API。
 
-在鉴权实现前，拒绝绑定非回环地址。driver 包暂不可安装。
+在鉴权实现前，拒绝绑定非回环地址。运行时仅支持 `openai-http` 协议。当已保存的模型锁引用某个包时，拒绝删除该包。
 
 ## 用法
 
@@ -55,11 +58,27 @@ cargo build -p mc-cli
 ./target/debug/mc source lint path/to/registry
 ```
 
-安装和列出引擎包：
+安装、查看和列出引擎包：
 
 ```sh
 ./target/debug/mc engine install llama.cpp --variant cpu
 ./target/debug/mc engine list
+./target/debug/mc engine show llama.cpp
+```
+
+安装、列出和查看 driver 包：
+
+```sh
+./target/debug/mc driver install example-driver --version 1.0.0
+./target/debug/mc driver list
+./target/debug/mc driver show example-driver
+```
+
+管理已安装的包：
+
+```sh
+./target/debug/mc package list
+./target/debug/mc package remove driver example-driver 1.0.0
 ```
 
 管理模型（模型源使用 `hf://`、`ms://`、`https://` 或 `file:///` URI）：
@@ -87,9 +106,11 @@ HTTP API：
 - `GET /healthz`, `GET /api/v1/status`
 - `/api/v1/sources`：列出、添加、更新和删除 Git registry 源
 - `/api/v1/engines`：列出、查看和安装引擎包
+- `/api/v1/drivers`：列出、查看和安装 driver 包
+- `/api/v1/packages`：列出和删除已安装的包
 - `/api/v1/models`：列出、查看、创建、拉取（NDJSON 流）、加载、卸载和删除模型
 - `GET /api/v1/ps`
-- `POST /v1/chat/completions`（`stream` 为 `true` 时使用 SSE）
+- `POST /v1/chat/completions`（`stream` 为 `true` 时使用 SSE；达到 `max_in_flight` 时返回 HTTP 429）
 
 运行测试：
 

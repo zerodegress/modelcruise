@@ -18,3 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - llama.cpp runtime management with `mc run`, `mc load`, `mc unload`, and `mc ps`.
 - OpenAI-compatible `POST /v1/chat/completions` with SSE streaming when `stream` is `true`.
 - Management API under `/api/v1` for sources, engines, models, and running processes.
+- External driver package management with `mc driver install`, `mc driver list`, and `mc driver show`.
+- Engine inspection with `mc engine show`, and installed package management with `mc package list` and `mc package remove`; removal is refused while a stored model lock references the package.
+- Engine package installation now supports engines that require an external driver.
+- Model pulls and locks include the selected driver package, and `mc pull`, `mc load`, and `mc ps` report driver details.
+- Config templates declared by engine definitions and driver packages are rendered at runtime and passed to commands through the `{config}` placeholder.
+- Driver and engine processes are supervised together and cleaned up on unload, failure, or shutdown.
+- Per-model chat concurrency limits with `lifecycle.max_in_flight`; requests over the limit return HTTP 429.
+- Management API routes for driver packages and installed packages under `/api/v1`.
