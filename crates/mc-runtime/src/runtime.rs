@@ -3,18 +3,30 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mc_core::engine::EngineDefinition;
 use mc_engines::CommandInput;
+use mc_engines::CommandSpec;
+use mc_engines::DriverCommandInput;
+use mc_engines::DriverTemplateContext;
+use mc_engines::TemplateContext;
+use mc_engines::TemplateSource;
 use mc_engines::build_command;
+use mc_engines::build_driver_command;
+use mc_engines::render_template;
 use nix::sys::signal::Signal;
-use nix::sys::signal::kill;
+use nix::sys::signal::killpg;
 use nix::unistd::Pid;
 use reqwest::Client;
 use thiserror::Error;
 use tokio::process::Child;
 use tokio::sync::Mutex;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio::time::sleep;
 use tokio::time::timeout;
@@ -25,6 +37,8 @@ const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 10;
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone)]
 pub struct LoadRequest {
     pub model: String,
@@ -33,7 +47,28 @@ pub struct LoadRequest {
     pub engine_bin: PathBuf,
     pub model_primary: PathBuf,
     pub logs_dir: PathBuf,
+    pub run_dir: PathBuf,
     pub port: Option<u16>,
+    pub engine_port: Option<u16>,
+    pub engine_template: Option<TemplateSource>,
+    pub driver: Option<DriverLoadRequest>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DriverLoadRequest {
+    pub name: String,
+    pub entrypoint: PathBuf,
+    pub args: Vec<String>,
+    pub ready_path: Option<String>,
+    pub ready_timeout_secs: Option<u64>,
+    pub shutdown_grace_secs: Option<u64>,
+    pub template: Option<TemplateSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverProcessInfo {
+    pub pid: u32,
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,35 +76,61 @@ pub struct ProcessInfo {
     pub model: String,
     pub pid: u32,
     pub port: u16,
+    pub driver: Option<DriverProcessInfo>,
+}
+
+pub struct ChatResponse {
+    response: reqwest::Response,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl ChatResponse {
+    pub fn into_parts(self) -> (reqwest::Response, Option<OwnedSemaphorePermit>) {
+        (self.response, self.permit)
+    }
 }
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error("engine for model `{model}` is not loaded")]
     NotLoaded { model: String },
-    #[error("engine command for model `{model}` is invalid: {message}")]
+    #[error("command for model `{model}` is invalid: {message}")]
     Command { model: String, message: String },
-    #[error("failed to start engine process for model `{model}`: {message}")]
+    #[error("failed to start process for model `{model}`: {message}")]
     Spawn { model: String, message: String },
-    #[error("engine process for model `{model}` exited before becoming ready")]
+    #[error("process for model `{model}` exited before becoming ready")]
     Exited { model: String },
-    #[error("engine for model `{model}` did not become ready within {timeout_secs} seconds")]
+    #[error("process for model `{model}` did not become ready within {timeout_secs} seconds")]
     ReadyTimeout { model: String, timeout_secs: u64 },
     #[error("engine request for model `{model}` failed: {message}")]
     Upstream { model: String, message: String },
     #[error("engine runtime error: {message}")]
     Io { message: String },
+    #[error("engine for model `{model}` is busy (max_in_flight reached)")]
+    Busy { model: String },
 }
 
-struct EngineProcess {
+struct ManagedProcess {
     child: Child,
-    info: ProcessInfo,
+    pid: u32,
     shutdown_grace_secs: u64,
+}
+
+struct DriverProcess {
+    process: ManagedProcess,
+    port: u16,
+}
+
+struct LoadedEntry {
+    engine: ManagedProcess,
+    driver: Option<DriverProcess>,
+    engine_port: u16,
+    semaphore: Option<Arc<Semaphore>>,
 }
 
 #[derive(Default)]
 struct RuntimeState {
-    processes: BTreeMap<String, EngineProcess>,
+    processes: BTreeMap<String, LoadedEntry>,
 }
 
 pub struct Runtime {
@@ -99,113 +160,293 @@ impl Runtime {
             engine_bin,
             model_primary,
             logs_dir,
+            run_dir,
             port: requested_port,
+            engine_port: requested_engine_port,
+            engine_template,
+            driver,
         } = request;
         let mut state = self.state.lock().await;
-        if let Some(process) = state.processes.get_mut(&model) {
-            let alive = is_running(process);
-            let info = process.info.clone();
+        if let Some(existing) = state.processes.get_mut(&model) {
+            let alive = entry_alive(existing);
+            let info = entry_info(&model, existing);
             if alive {
                 return Ok(info);
             }
         }
-        state.processes.remove(&model);
-        let port = select_port(requested_port)?;
-        let command = build_command(&CommandInput {
+        if let Some(dead) = state.processes.remove(&model) {
+            stop_entry(dead).await;
+        }
+        let (service_port, engine_port) = resolve_ports(
+            &model,
+            driver.is_some(),
+            requested_port,
+            requested_engine_port,
+        )?;
+        let engine_target = engine_template
+            .as_ref()
+            .map(|template| run_dir.join(&model).join("engine").join(&template.target));
+        let driver_target = driver
+            .as_ref()
+            .and_then(|driver| driver.template.as_ref())
+            .map(|template| run_dir.join(&model).join("driver").join(&template.target));
+        let driver_context = driver.as_ref().map(|driver| DriverTemplateContext {
+            name: &driver.name,
+            host: HOST,
+            port: service_port,
+        });
+        let template_context = TemplateContext {
+            model_name: &model,
+            model_primary: &model_primary,
+            engine_name: &engine.name,
+            engine_host: HOST,
+            engine_port,
+            driver: driver_context,
+            config: &engine_config,
+        };
+        let engine_content = match (&engine_template, &engine_target) {
+            (Some(template), Some(_)) => Some(
+                render_template(template, &template_context).map_err(|error| {
+                    RuntimeError::Command {
+                        model: model.clone(),
+                        message: error.to_string(),
+                    }
+                })?,
+            ),
+            _ => None,
+        };
+        let driver_content = match (
+            driver.as_ref().and_then(|driver| driver.template.as_ref()),
+            &driver_target,
+        ) {
+            (Some(template), Some(_)) => Some(
+                render_template(template, &template_context).map_err(|error| {
+                    RuntimeError::Command {
+                        model: model.clone(),
+                        message: error.to_string(),
+                    }
+                })?,
+            ),
+            _ => None,
+        };
+        let engine_command = build_command(&CommandInput {
             engine: &engine,
             config: &engine_config,
             engine_bin: &engine_bin,
             model_primary: &model_primary,
             model_name: &model,
             host: HOST,
-            port,
+            port: engine_port,
+            config_path: engine_target.as_deref(),
         })
         .map_err(|error| RuntimeError::Command {
             model: model.clone(),
             message: error.to_string(),
         })?;
-        let ready_path = engine.lifecycle.ready_path.as_deref();
-        let ready_timeout_secs = engine
-            .lifecycle
-            .ready_timeout_secs
-            .unwrap_or(DEFAULT_READY_TIMEOUT_SECS);
-        let shutdown_grace_secs = engine
+        let driver_command = match &driver {
+            Some(driver_request) => Some(
+                build_driver_command(&DriverCommandInput {
+                    entrypoint: &driver_request.entrypoint,
+                    args: &driver_request.args,
+                    engine_host: HOST,
+                    engine_port,
+                    host: HOST,
+                    port: service_port,
+                    model_name: &model,
+                    model_primary: &model_primary,
+                    config_path: driver_target.as_deref(),
+                })
+                .map_err(|error| RuntimeError::Command {
+                    model: model.clone(),
+                    message: error.to_string(),
+                })?,
+            ),
+            None => None,
+        };
+        let mut written_engine = false;
+        if let (Some(path), Some(content)) = (&engine_target, &engine_content) {
+            write_template_file(path, content, &model).await?;
+            written_engine = true;
+        }
+        if let (Some(path), Some(content)) = (&driver_target, &driver_content)
+            && let Err(error) = write_template_file(path, content, &model).await
+        {
+            if written_engine && let Some(engine_path) = &engine_target {
+                let _ = tokio::fs::remove_file(engine_path).await;
+            }
+            return Err(error);
+        }
+        let (engine_stdout, engine_stderr) = open_log_streams(
+            &logs_dir,
+            &logs_dir.join(format!("{model}.log")),
+            "engine",
+            &model,
+        )
+        .await?;
+        let mut driver_streams = match &driver {
+            Some(_) => Some(
+                open_log_streams(
+                    &logs_dir,
+                    &logs_dir.join(format!("{model}.driver.log")),
+                    "driver",
+                    &model,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let engine_grace = engine
             .lifecycle
             .shutdown_grace_secs
             .unwrap_or(DEFAULT_SHUTDOWN_GRACE_SECS);
-        let log_path = logs_dir.join(format!("{model}.log"));
-        let (stdout, stderr) = open_log_streams(&logs_dir, &log_path, &model).await?;
-        let mut spawn_command = tokio::process::Command::new(&command.program);
-        spawn_command
-            .args(&command.args)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .kill_on_drop(true);
-        let mut child = spawn_command.spawn().map_err(|error| RuntimeError::Spawn {
-            model: model.clone(),
-            message: error.to_string(),
-        })?;
-        let Some(pid) = child.id() else {
-            return Err(RuntimeError::Spawn {
-                model,
-                message: "engine process did not provide a process id".to_string(),
-            });
-        };
-        wait_until_ready(
+        let engine_ready_path = engine.lifecycle.ready_path.clone();
+        let engine_ready_timeout = engine
+            .lifecycle
+            .ready_timeout_secs
+            .unwrap_or(DEFAULT_READY_TIMEOUT_SECS);
+        let (mut engine_child, engine_pid) =
+            spawn_process(&engine_command, engine_stdout, engine_stderr, &model).await?;
+        if let Err(error) = wait_until_ready(
             &self.client,
-            &mut child,
+            &mut [&mut engine_child],
             &model,
-            port,
-            ready_path,
-            ready_timeout_secs,
+            engine_port,
+            engine_ready_path.as_deref(),
+            engine_ready_timeout,
         )
-        .await?;
-        let info = ProcessInfo {
-            model: model.clone(),
-            pid,
-            port,
+        .await
+        {
+            terminate_process_group(&mut engine_child, engine_pid).await;
+            return Err(error);
+        }
+        let driver_process = if let Some(driver_request) = &driver {
+            let (Some(command), Some(streams)) = (&driver_command, driver_streams.take()) else {
+                terminate_process_group(&mut engine_child, engine_pid).await;
+                return Err(RuntimeError::Spawn {
+                    model: model.clone(),
+                    message: "driver command was not prepared".to_string(),
+                });
+            };
+            let (driver_stdout, driver_stderr) = streams;
+            let (mut driver_child, driver_pid) =
+                match spawn_process(command, driver_stdout, driver_stderr, &model).await {
+                    Ok(spawned) => spawned,
+                    Err(error) => {
+                        terminate_process_group(&mut engine_child, engine_pid).await;
+                        return Err(error);
+                    }
+                };
+            let driver_ready_timeout = driver_request
+                .ready_timeout_secs
+                .unwrap_or(DEFAULT_READY_TIMEOUT_SECS);
+            if let Err(error) = wait_until_ready(
+                &self.client,
+                &mut [&mut engine_child, &mut driver_child],
+                &model,
+                service_port,
+                driver_request.ready_path.as_deref(),
+                driver_ready_timeout,
+            )
+            .await
+            {
+                terminate_process_group(&mut driver_child, driver_pid).await;
+                terminate_process_group(&mut engine_child, engine_pid).await;
+                return Err(error);
+            }
+            let driver_grace = driver_request
+                .shutdown_grace_secs
+                .unwrap_or(DEFAULT_SHUTDOWN_GRACE_SECS);
+            Some(DriverProcess {
+                process: ManagedProcess {
+                    child: driver_child,
+                    pid: driver_pid,
+                    shutdown_grace_secs: driver_grace,
+                },
+                port: service_port,
+            })
+        } else {
+            None
         };
-        state.processes.insert(
-            model,
-            EngineProcess {
-                child,
-                info: info.clone(),
-                shutdown_grace_secs,
+        let semaphore = engine
+            .lifecycle
+            .max_in_flight
+            .map(|limit| Arc::new(Semaphore::new(limit as usize)));
+        let entry = LoadedEntry {
+            engine: ManagedProcess {
+                child: engine_child,
+                pid: engine_pid,
+                shutdown_grace_secs: engine_grace,
             },
-        );
+            driver: driver_process,
+            engine_port,
+            semaphore,
+        };
+        let info = entry_info(&model, &entry);
+        state.processes.insert(model, entry);
         Ok(info)
     }
 
     pub async fn list(&self) -> Vec<ProcessInfo> {
-        let mut state = self.state.lock().await;
-        state.processes.retain(|_, process| is_running(process));
-        state
-            .processes
-            .values()
-            .map(|process| process.info.clone())
-            .collect()
+        let mut dead = Vec::new();
+        let alive = {
+            let mut state = self.state.lock().await;
+            let models: Vec<String> = state.processes.keys().cloned().collect();
+            let mut alive = Vec::with_capacity(models.len());
+            for model in models {
+                let is_alive = match state.processes.get_mut(&model) {
+                    Some(entry) => {
+                        let entry_is_alive = entry_alive(entry);
+                        if entry_is_alive {
+                            alive.push(entry_info(&model, entry));
+                        }
+                        entry_is_alive
+                    }
+                    None => false,
+                };
+                if !is_alive && let Some(entry) = state.processes.remove(&model) {
+                    dead.push(entry);
+                }
+            }
+            alive
+        };
+        for entry in dead {
+            stop_entry(entry).await;
+        }
+        alive
     }
 
     pub async fn unload(&self, model: &str) -> Result<(), RuntimeError> {
-        let mut state = self.state.lock().await;
-        let Some(process) = state.processes.remove(model) else {
-            return Err(RuntimeError::NotLoaded {
-                model: model.to_string(),
-            });
+        let (alive, entry) = {
+            let mut state = self.state.lock().await;
+            let Some(existing) = state.processes.get_mut(model) else {
+                return Err(RuntimeError::NotLoaded {
+                    model: model.to_string(),
+                });
+            };
+            let alive = entry_alive(existing);
+            let entry = state.processes.remove(model);
+            (alive, entry)
         };
-        stop_process(process).await;
-        Ok(())
+        if let Some(entry) = entry {
+            stop_entry(entry).await;
+        }
+        if alive {
+            Ok(())
+        } else {
+            Err(RuntimeError::NotLoaded {
+                model: model.to_string(),
+            })
+        }
     }
 
     pub async fn shutdown(&self) {
-        let processes: Vec<EngineProcess> = {
+        let entries: Vec<LoadedEntry> = {
             let mut state = self.state.lock().await;
-            let processes = std::mem::take(&mut state.processes);
-            processes.into_values().collect()
+            let entries = std::mem::take(&mut state.processes);
+            entries.into_values().collect()
         };
-        for process in processes {
-            stop_process(process).await;
+        for entry in entries {
+            stop_entry(entry).await;
         }
     }
 
@@ -213,23 +454,43 @@ impl Runtime {
         &self,
         model: &str,
         body: &serde_json::Value,
-    ) -> Result<reqwest::Response, RuntimeError> {
-        let port = {
+    ) -> Result<ChatResponse, RuntimeError> {
+        let (service_port, permit) = {
             let mut state = self.state.lock().await;
-            let Some(process) = state.processes.get_mut(model) else {
+            let Some(existing) = state.processes.get_mut(model) else {
                 return Err(RuntimeError::NotLoaded {
                     model: model.to_string(),
                 });
             };
-            let alive = is_running(process);
-            let port = process.info.port;
+            let alive = entry_alive(existing);
             if !alive {
-                state.processes.remove(model);
+                let dead = state.processes.remove(model);
+                drop(state);
+                if let Some(dead) = dead {
+                    stop_entry(dead).await;
+                }
                 return Err(RuntimeError::NotLoaded {
                     model: model.to_string(),
                 });
             }
-            port
+            let Some(entry) = state.processes.get_mut(model) else {
+                return Err(RuntimeError::NotLoaded {
+                    model: model.to_string(),
+                });
+            };
+            let service_port = entry_service_port(entry);
+            let permit = match &entry.semaphore {
+                Some(semaphore) => match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        return Err(RuntimeError::Busy {
+                            model: model.to_string(),
+                        });
+                    }
+                },
+                None => None,
+            };
+            (service_port, permit)
         };
         if !body.is_object() {
             return Err(RuntimeError::Upstream {
@@ -237,9 +498,29 @@ impl Runtime {
                 message: "request body must be a JSON object".to_string(),
             });
         }
+        let mut dead = None;
+        let alive = {
+            let mut state = self.state.lock().await;
+            let alive = match state.processes.get_mut(model) {
+                Some(entry) => entry_alive(entry),
+                None => false,
+            };
+            if !alive {
+                dead = state.processes.remove(model);
+            }
+            alive
+        };
+        if !alive {
+            if let Some(dead) = dead {
+                stop_entry(dead).await;
+            }
+            return Err(RuntimeError::NotLoaded {
+                model: model.to_string(),
+            });
+        }
         let response = self
             .client
-            .post(chat_url(port))
+            .post(chat_url(service_port))
             .json(body)
             .send()
             .await
@@ -247,40 +528,151 @@ impl Runtime {
                 model: model.to_string(),
                 message: error.to_string(),
             })?;
-        Ok(response)
+        Ok(ChatResponse { response, permit })
     }
 }
 
-fn select_port(requested: Option<u16>) -> Result<u16, RuntimeError> {
+fn entry_info(model: &str, entry: &LoadedEntry) -> ProcessInfo {
+    ProcessInfo {
+        model: model.to_string(),
+        pid: entry.engine.pid,
+        port: entry.engine_port,
+        driver: entry.driver.as_ref().map(|driver| DriverProcessInfo {
+            pid: driver.process.pid,
+            port: driver.port,
+        }),
+    }
+}
+
+fn entry_service_port(entry: &LoadedEntry) -> u16 {
+    entry
+        .driver
+        .as_ref()
+        .map(|driver| driver.port)
+        .unwrap_or(entry.engine_port)
+}
+
+fn process_alive(process: &mut ManagedProcess) -> bool {
+    matches!(process.child.try_wait(), Ok(None))
+}
+
+fn entry_alive(entry: &mut LoadedEntry) -> bool {
+    let engine_alive = process_alive(&mut entry.engine);
+    let driver_alive = entry
+        .driver
+        .as_mut()
+        .is_none_or(|driver| process_alive(&mut driver.process));
+    engine_alive && driver_alive
+}
+
+fn select_port(requested: Option<u16>, avoid: Option<u16>) -> Result<u16, RuntimeError> {
     if let Some(port) = requested {
         return Ok(port);
     }
-    let listener = TcpListener::bind((HOST, 0)).map_err(|error| RuntimeError::Io {
-        message: format!("failed to allocate a local port: {error}"),
-    })?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| RuntimeError::Io {
-            message: format!("failed to read the allocated local port: {error}"),
-        })?
-        .port();
-    if port == 0 {
-        return Err(RuntimeError::Io {
-            message: "allocated local port is zero".to_string(),
-        });
+    for _ in 0..64 {
+        let listener = TcpListener::bind((HOST, 0)).map_err(|error| RuntimeError::Io {
+            message: format!("failed to allocate a local port: {error}"),
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| RuntimeError::Io {
+                message: format!("failed to read the allocated local port: {error}"),
+            })?
+            .port();
+        drop(listener);
+        if port != 0 && Some(port) != avoid {
+            return Ok(port);
+        }
     }
-    Ok(port)
+    Err(RuntimeError::Io {
+        message: "failed to allocate a distinct local port".to_string(),
+    })
+}
+
+fn resolve_ports(
+    model: &str,
+    has_driver: bool,
+    requested: Option<u16>,
+    requested_engine: Option<u16>,
+) -> Result<(u16, u16), RuntimeError> {
+    if !has_driver {
+        let port = select_port(requested.or(requested_engine), None)?;
+        return Ok((port, port));
+    }
+    match (requested, requested_engine) {
+        (Some(service), Some(engine)) => {
+            if service == engine {
+                return Err(RuntimeError::Command {
+                    model: model.to_string(),
+                    message: "service port and engine port must be different".to_string(),
+                });
+            }
+            Ok((service, engine))
+        }
+        (Some(service), None) => {
+            let engine = select_port(None, Some(service))?;
+            Ok((service, engine))
+        }
+        (None, Some(engine)) => {
+            let service = select_port(None, Some(engine))?;
+            Ok((service, engine))
+        }
+        (None, None) => {
+            let service = select_port(None, None)?;
+            let engine = select_port(None, Some(service))?;
+            Ok((service, engine))
+        }
+    }
+}
+
+async fn write_template_file(path: &Path, content: &str, model: &str) -> Result<(), RuntimeError> {
+    let Some(parent) = path.parent() else {
+        return Err(RuntimeError::Command {
+            model: model.to_string(),
+            message: format!(
+                "template target has no parent directory: {}",
+                path.display()
+            ),
+        });
+    };
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|error| RuntimeError::Command {
+            model: model.to_string(),
+            message: format!("failed to create template directory: {error}"),
+        })?;
+    let temp_path = parent.join(format!(
+        ".template-{}-{}.tmp",
+        std::process::id(),
+        TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = tokio::fs::write(&temp_path, content.as_bytes()).await;
+    let result = match written {
+        Ok(()) => tokio::fs::rename(&temp_path, path).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            Err(RuntimeError::Command {
+                model: model.to_string(),
+                message: format!("failed to write template file: {error}"),
+            })
+        }
+    }
 }
 
 async fn open_log_streams(
     logs_dir: &Path,
     log_path: &Path,
+    kind: &str,
     model: &str,
 ) -> Result<(Stdio, Stdio), RuntimeError> {
     tokio::fs::create_dir_all(logs_dir)
         .await
         .map_err(|error| RuntimeError::Io {
-            message: format!("failed to create engine log directory for model `{model}`: {error}"),
+            message: format!("failed to create {kind} log directory for model `{model}`: {error}"),
         })?;
     let file = tokio::fs::OpenOptions::new()
         .create(true)
@@ -288,18 +680,47 @@ async fn open_log_streams(
         .open(log_path)
         .await
         .map_err(|error| RuntimeError::Io {
-            message: format!("failed to open engine log for model `{model}`: {error}"),
+            message: format!("failed to open {kind} log for model `{model}`: {error}"),
         })?;
     let standard = file.into_std().await;
     let stderr = standard.try_clone().map_err(|error| RuntimeError::Io {
-        message: format!("failed to clone engine log handle for model `{model}`: {error}"),
+        message: format!("failed to clone {kind} log handle for model `{model}`: {error}"),
     })?;
     Ok((Stdio::from(standard), Stdio::from(stderr)))
 }
 
+async fn spawn_process(
+    command: &CommandSpec,
+    stdout: Stdio,
+    stderr: Stdio,
+    model: &str,
+) -> Result<(Child, u32), RuntimeError> {
+    let mut builder = tokio::process::Command::new(&command.program);
+    builder
+        .args(&command.args)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .kill_on_drop(true)
+        .process_group(0);
+    let mut child = builder.spawn().map_err(|error| RuntimeError::Spawn {
+        model: model.to_string(),
+        message: error.to_string(),
+    })?;
+    let Some(pid) = child.id() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(RuntimeError::Spawn {
+            model: model.to_string(),
+            message: "process did not provide a process id".to_string(),
+        });
+    };
+    Ok((child, pid))
+}
+
 async fn wait_until_ready(
     client: &Client,
-    child: &mut Child,
+    children: &mut [&mut Child],
     model: &str,
     port: u16,
     ready_path: Option<&str>,
@@ -308,14 +729,15 @@ async fn wait_until_ready(
     let started = Instant::now();
     let total = Duration::from_secs(timeout_secs);
     loop {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return Err(RuntimeError::Exited {
-                model: model.to_string(),
-            });
+        for child in children.iter_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return Err(RuntimeError::Exited {
+                    model: model.to_string(),
+                });
+            }
         }
         let remaining = total.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            terminate_child(child).await;
             return Err(RuntimeError::ReadyTimeout {
                 model: model.to_string(),
                 timeout_secs,
@@ -331,7 +753,6 @@ async fn wait_until_ready(
         }
         let remaining = total.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            terminate_child(child).await;
             return Err(RuntimeError::ReadyTimeout {
                 model: model.to_string(),
                 timeout_secs,
@@ -359,23 +780,32 @@ async fn probe_tcp(port: u16, limit: Duration) -> bool {
     )
 }
 
-async fn terminate_child(child: &mut Child) {
+async fn terminate_process_group(child: &mut Child, pid: u32) {
+    let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
     let _ = child.start_kill();
     let _ = child.wait().await;
 }
 
-fn is_running(process: &mut EngineProcess) -> bool {
-    matches!(process.child.try_wait(), Ok(None))
-}
-
-async fn stop_process(mut process: EngineProcess) {
-    let _ = kill(Pid::from_raw(process.info.pid as i32), Signal::SIGTERM);
+async fn stop_process(mut process: ManagedProcess) {
+    let group = Pid::from_raw(process.pid as i32);
+    let _ = killpg(group, Signal::SIGTERM);
     let grace = Duration::from_secs(process.shutdown_grace_secs);
     let exited = matches!(timeout(grace, process.child.wait()).await, Ok(Ok(_)));
     if !exited {
-        let _ = process.child.start_kill();
-        let _ = process.child.wait().await;
+        let _ = killpg(group, Signal::SIGKILL);
+        if process.child.wait().await.is_err() {
+            let _ = process.child.start_kill();
+            let _ = process.child.wait().await;
+        }
     }
+}
+
+async fn stop_entry(entry: LoadedEntry) {
+    let LoadedEntry { engine, driver, .. } = entry;
+    if let Some(driver) = driver {
+        stop_process(driver.process).await;
+    }
+    stop_process(engine).await;
 }
 
 fn chat_url(port: u16) -> String {
@@ -384,8 +814,10 @@ fn chat_url(port: u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::RuntimeError;
     use super::chat_url;
     use super::probe_url;
+    use super::resolve_ports;
     use super::select_port;
 
     #[test]
@@ -404,7 +836,57 @@ mod tests {
 
     #[test]
     fn select_port_prefers_requested_and_allocates_free_port() {
-        assert_eq!(select_port(Some(12345)).unwrap(), 12345);
-        assert!(select_port(None).unwrap() > 0);
+        assert_eq!(select_port(Some(12345), None).unwrap(), 12345);
+        let first = select_port(None, None).unwrap();
+        let second = select_port(None, Some(first)).unwrap();
+        assert!(first > 0);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn resolve_ports_without_driver_prefers_port_over_engine_port() {
+        assert_eq!(
+            resolve_ports("model", false, Some(8000), Some(9000)).unwrap(),
+            (8000, 8000)
+        );
+        assert_eq!(
+            resolve_ports("model", false, None, Some(9000)).unwrap(),
+            (9000, 9000)
+        );
+        assert_eq!(
+            resolve_ports("model", false, Some(8000), None).unwrap(),
+            (8000, 8000)
+        );
+        let (service, engine) = resolve_ports("model", false, None, None).unwrap();
+        assert_eq!(service, engine);
+        assert!(service > 0);
+    }
+
+    #[test]
+    fn resolve_ports_with_driver_requires_distinct_ports() {
+        let error = resolve_ports("model", true, Some(7000), Some(7000)).unwrap_err();
+        match error {
+            RuntimeError::Command { model, message } => {
+                assert_eq!(model, "model");
+                assert!(
+                    message.contains("different"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected Command error, got {other:?}"),
+        }
+        assert_eq!(
+            resolve_ports("model", true, Some(7000), Some(8000)).unwrap(),
+            (7000, 8000)
+        );
+        let (service, engine) = resolve_ports("model", true, Some(7000), None).unwrap();
+        assert_eq!(service, 7000);
+        assert_ne!(engine, service);
+        let (service, engine) = resolve_ports("model", true, None, Some(8000)).unwrap();
+        assert_eq!(engine, 8000);
+        assert_ne!(service, engine);
+        let (service, engine) = resolve_ports("model", true, None, None).unwrap();
+        assert!(service > 0 && engine > 0);
+        assert_ne!(service, engine);
     }
 }

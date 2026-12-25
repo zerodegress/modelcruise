@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -12,10 +13,13 @@ use mc_core::engine::Protocol;
 use mc_core::engine::VersionSchemeName;
 use mc_core::model::ResourcesConfig;
 use mc_core::model::Task;
+use mc_runtime::ChatResponse;
+use mc_runtime::DriverLoadRequest;
 use mc_runtime::LoadRequest;
 use mc_runtime::ProcessInfo;
 use mc_runtime::Runtime;
 use mc_runtime::RuntimeError;
+use mc_runtime::TemplateSource;
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
 use nix::sys::signal::kill;
@@ -59,6 +63,7 @@ fn fixture_engine(
             max_in_flight: None,
         },
         resources: ResourcesConfig::default(),
+        template: None,
     }
 }
 
@@ -88,14 +93,43 @@ fn load_request(
         engine_bin: temp.path().join("engine-bin"),
         model_primary: temp.path().join("model.gguf"),
         logs_dir: temp.path().join("logs"),
+        run_dir: temp.path().join("run"),
         port,
+        engine_port: None,
+        engine_template: None,
+        driver: None,
     }
+}
+
+fn driver_load_request(args: Vec<String>) -> DriverLoadRequest {
+    DriverLoadRequest {
+        name: "example-driver".to_string(),
+        entrypoint: PathBuf::from("/bin/sh"),
+        args,
+        ready_path: Some("/health".to_string()),
+        ready_timeout_secs: Some(5),
+        shutdown_grace_secs: Some(1),
+        template: None,
+    }
+}
+
+fn config_map(text: &str) -> BTreeMap<String, toml::Value> {
+    let value: toml::Value = toml::from_str(text).unwrap();
+    value.as_table().unwrap().clone().into_iter().collect()
 }
 
 async fn mount_health(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/health"))
         .respond_with(ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+}
+
+async fn mount_chat_json(server: &MockServer, body: serde_json::Value) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(server)
         .await;
 }
@@ -112,17 +146,32 @@ fn unused_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-async fn wait_for_log(logs_dir: &Path, model: &str, predicate: impl Fn(&str) -> bool) -> String {
-    let path = logs_dir.join(format!("{model}.log"));
+fn unused_ports() -> (u16, u16) {
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    (
+        first.local_addr().unwrap().port(),
+        second.local_addr().unwrap().port(),
+    )
+}
+
+async fn wait_for_file(path: &Path, predicate: impl Fn(&str) -> bool) -> String {
     for _ in 0..250 {
-        if let Ok(content) = tokio::fs::read_to_string(&path).await
+        if let Ok(content) = tokio::fs::read_to_string(path).await
             && predicate(&content)
         {
             return content;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("log file for model `{model}` did not reach the expected content");
+    panic!(
+        "file did not reach the expected content: {}",
+        path.display()
+    );
+}
+
+async fn wait_for_log(logs_dir: &Path, model: &str, predicate: impl Fn(&str) -> bool) -> String {
+    wait_for_file(&logs_dir.join(format!("{model}.log")), predicate).await
 }
 
 async fn wait_for_model_count(runtime: &Runtime, expected: usize) -> Vec<ProcessInfo> {
@@ -148,7 +197,7 @@ async fn read_pid_file(path: &Path) -> u32 {
     panic!("pid file was not written: {}", path.display());
 }
 
-fn not_loaded_model(result: Result<reqwest::Response, RuntimeError>) -> String {
+fn not_loaded_model(result: Result<ChatResponse, RuntimeError>) -> String {
     match result {
         Err(RuntimeError::NotLoaded { model }) => model,
         Err(other) => panic!("expected NotLoaded error, got {other:?}"),
@@ -176,6 +225,7 @@ async fn load_starts_engine_and_redirects_output_to_log() {
     assert_eq!(info.model, "example-model");
     assert!(info.pid > 0);
     assert_eq!(info.port, port);
+    assert!(info.driver.is_none());
     let logs_dir = temp.path().join("logs");
     let log = wait_for_log(&logs_dir, "example-model", |content| {
         content.contains("engine-stub")
@@ -402,8 +452,7 @@ async fn load_forwards_engine_config_to_parameter_flags() {
         .unwrap(),
     );
     let mut request = load_request("example-model", definition, Some(port), &temp);
-    let value: toml::Value = toml::from_str("ctx = 2048").unwrap();
-    request.engine_config = value.as_table().unwrap().clone().into_iter().collect();
+    request.engine_config = config_map("ctx = 2048\n");
     let info = runtime.load(request).await.unwrap();
     let logs_dir = temp.path().join("logs");
     let log = wait_for_log(&logs_dir, "example-model", |content| {
@@ -435,7 +484,7 @@ async fn load_reports_process_that_exits_before_ready() {
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "engine process for model `example-model` exited before becoming ready"
+        "process for model `example-model` exited before becoming ready"
     );
     match error {
         RuntimeError::Exited { model } => assert_eq!(model, "example-model"),
@@ -471,7 +520,7 @@ async fn load_times_out_when_engine_never_becomes_ready() {
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "engine for model `example-model` did not become ready within 1 seconds"
+        "process for model `example-model` did not become ready within 1 seconds"
     );
     match error {
         RuntimeError::ReadyTimeout {
@@ -510,7 +559,7 @@ async fn load_reports_invalid_engine_command() {
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "engine command for model `example-model` is invalid: unknown placeholder `{bogus}` in engine command"
+        "command for model `example-model` is invalid: unknown placeholder `{bogus}` in command"
     );
     match error {
         RuntimeError::Command { model, message } => {
@@ -540,7 +589,7 @@ async fn load_reports_spawn_failure() {
         .unwrap_err();
     let display = error.to_string();
     assert!(
-        display.starts_with("failed to start engine process for model `example-model`:"),
+        display.starts_with("failed to start process for model `example-model`:"),
         "unexpected message: {display}"
     );
     match error {
@@ -703,11 +752,7 @@ async fn chat_forwards_json_request_and_returns_response() {
             "finish_reason": "stop"
         }]
     });
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(completion.clone()))
-        .mount(&server)
-        .await;
+    mount_chat_json(&server, completion.clone()).await;
     let temp = tempdir().unwrap();
     let runtime = Runtime::new().unwrap();
     let info = runtime
@@ -724,7 +769,12 @@ async fn chat_forwards_json_request_and_returns_response() {
         "messages": [{"role": "user", "content": "hello"}],
         "stream": false
     });
-    let response = runtime.chat("example-model", &body).await.unwrap();
+    let (response, permit) = runtime
+        .chat("example-model", &body)
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(permit.is_none());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let content_type = response
         .headers()
@@ -788,7 +838,12 @@ async fn chat_forwards_sse_response_stream() {
         "messages": [{"role": "user", "content": "hello"}],
         "stream": true
     });
-    let response = runtime.chat("example-model", &body).await.unwrap();
+    let (response, permit) = runtime
+        .chat("example-model", &body)
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(permit.is_none());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let content_type = response
         .headers()
@@ -876,13 +931,15 @@ async fn chat_preserves_non_success_upstream_response() {
         ))
         .await
         .unwrap();
-    let response = runtime
+    let (response, permit) = runtime
         .chat(
             "example-model",
             &json!({"model": "example-model", "messages": []}),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_parts();
+    assert!(permit.is_none());
     assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     let echoed = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(echoed, json!({"error": "engine overloaded"}));
@@ -967,4 +1024,504 @@ async fn chat_reports_upstream_error_when_engine_port_is_unavailable() {
     }
     runtime.unload("example-model").await.unwrap();
     assert!(process_gone(info.pid));
+}
+
+#[tokio::test]
+async fn driver_load_starts_engine_and_driver_on_separate_ports() {
+    let engine_server = MockServer::start().await;
+    let driver_server = MockServer::start().await;
+    mount_health(&engine_server).await;
+    mount_health(&driver_server).await;
+    let engine_port = engine_server.address().port();
+    let driver_port = driver_server.address().port();
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let args_file = temp.path().join("driver-args.txt");
+    let expected_args = format!("{engine_port}|{driver_port}");
+    let driver_script = format!(
+        "printf '%s' '{{engine.port}}|{{port}}' > '{}'; echo driver-stub; exec sleep 30",
+        args_file.display()
+    );
+    let mut request = load_request(
+        "driver-model",
+        fixture_engine(
+            &["/bin/sh", "-c", "echo engine-stub; exec sleep 30"],
+            Some("/health"),
+            5,
+            1,
+        ),
+        Some(driver_port),
+        &temp,
+    );
+    request.engine_port = Some(engine_port);
+    request.driver = Some(driver_load_request(vec!["-c".to_string(), driver_script]));
+    let info = runtime.load(request).await.unwrap();
+    assert_eq!(info.model, "driver-model");
+    assert_eq!(info.port, engine_port);
+    assert!(info.pid > 0);
+    let driver = info.driver.clone().expect("driver process info");
+    assert_eq!(driver.port, driver_port);
+    assert!(driver.pid > 0);
+    assert_ne!(driver.pid, info.pid);
+    assert!(!process_gone(info.pid));
+    assert!(!process_gone(driver.pid));
+    let logs_dir = temp.path().join("logs");
+    let engine_log = wait_for_log(&logs_dir, "driver-model", |content| {
+        content.contains("engine-stub")
+    })
+    .await;
+    assert!(engine_log.contains("engine-stub"));
+    let driver_log = wait_for_file(&logs_dir.join("driver-model.driver.log"), |content| {
+        content.contains("driver-stub")
+    })
+    .await;
+    assert!(driver_log.contains("driver-stub"));
+    let rendered_args =
+        wait_for_file(&args_file, |content| content == expected_args.as_str()).await;
+    assert_eq!(rendered_args, expected_args);
+    let driver_reply = json!({"from": "driver"});
+    mount_chat_json(&driver_server, driver_reply.clone()).await;
+    mount_chat_json(&engine_server, json!({"from": "engine"})).await;
+    let body = json!({"model": "driver-model", "messages": []});
+    let (response, permit) = runtime
+        .chat("driver-model", &body)
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(permit.is_none());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let echoed = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(echoed, driver_reply);
+    let engine_requests = engine_server.received_requests().await.unwrap_or_default();
+    assert!(
+        !engine_requests
+            .iter()
+            .any(|request| request.url.path() == "/v1/chat/completions")
+    );
+    let driver_requests = driver_server.received_requests().await.unwrap_or_default();
+    assert!(driver_requests.iter().any(|request| {
+        request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
+    }));
+    runtime.unload("driver-model").await.unwrap();
+    assert!(process_gone(info.pid));
+    assert!(process_gone(driver.pid));
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn load_renders_templates_with_ports_and_config() {
+    let engine_server = MockServer::start().await;
+    let driver_server = MockServer::start().await;
+    let engine_port = engine_server.address().port();
+    let driver_port = driver_server.address().port();
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let engine_target = temp
+        .path()
+        .join("run")
+        .join("templated-model")
+        .join("engine")
+        .join("engine.yaml");
+    let driver_target = temp
+        .path()
+        .join("run")
+        .join("templated-model")
+        .join("driver")
+        .join("driver.yaml");
+    let engine_capture = temp.path().join("engine-config-path.txt");
+    let driver_capture = temp.path().join("driver-config-path.txt");
+    let engine_script = format!(
+        "printf %s \"$1\" > '{}'; exec sleep 30",
+        engine_capture.display()
+    );
+    let driver_script = format!(
+        "printf %s \"$1\" > '{}'; exec sleep 30",
+        driver_capture.display()
+    );
+    let mut definition = fixture_engine(
+        &["/bin/sh", "-c", engine_script.as_str(), "sh", "{config}"],
+        None,
+        5,
+        1,
+    );
+    definition.params.insert(
+        "alias".to_string(),
+        parse_toml::<ParamSpec>("type = \"string\"").unwrap(),
+    );
+    definition.params.insert(
+        "ctx".to_string(),
+        parse_toml::<ParamSpec>("type = \"integer\"").unwrap(),
+    );
+    let mut request = load_request("templated-model", definition, Some(driver_port), &temp);
+    request.engine_port = Some(engine_port);
+    request.engine_config = config_map("alias = \"example-alias\"\nctx = 2048\n");
+    request.engine_template = Some(TemplateSource {
+        target: "engine.yaml".to_string(),
+        content: "model={{ model.name }} engine={{ engine.host }}:{{ engine.port }} driver={{ driver.name }}:{{ driver.host }}:{{ driver.port }} alias={{ config.alias }} ctx={{ config.ctx }}".to_string(),
+    });
+    let mut driver = driver_load_request(vec![
+        "-c".to_string(),
+        driver_script,
+        "sh".to_string(),
+        "{config}".to_string(),
+    ]);
+    driver.ready_path = None;
+    driver.template = Some(TemplateSource {
+        target: "driver.yaml".to_string(),
+        content: "driver={{ driver.name }} service={{ driver.port }} engine={{ engine.port }} model={{ model.name }} alias={{ config.alias }}".to_string(),
+    });
+    request.driver = Some(driver);
+    let info = runtime.load(request).await.unwrap();
+    assert_eq!(info.port, engine_port);
+    assert_eq!(
+        info.driver.as_ref().map(|driver| driver.port),
+        Some(driver_port)
+    );
+    let engine_rendered = tokio::fs::read_to_string(&engine_target).await.unwrap();
+    assert_eq!(
+        engine_rendered,
+        format!(
+            "model=templated-model engine=127.0.0.1:{engine_port} driver=example-driver:127.0.0.1:{driver_port} alias=example-alias ctx=2048"
+        )
+    );
+    let driver_rendered = tokio::fs::read_to_string(&driver_target).await.unwrap();
+    assert_eq!(
+        driver_rendered,
+        format!(
+            "driver=example-driver service={driver_port} engine={engine_port} model=templated-model alias=example-alias"
+        )
+    );
+    let expected_engine_config = engine_target.display().to_string();
+    let observed_engine_config = wait_for_file(&engine_capture, |content| {
+        content == expected_engine_config.as_str()
+    })
+    .await;
+    assert_eq!(observed_engine_config, expected_engine_config);
+    let expected_driver_config = driver_target.display().to_string();
+    let observed_driver_config = wait_for_file(&driver_capture, |content| {
+        content == expected_driver_config.as_str()
+    })
+    .await;
+    assert_eq!(observed_driver_config, expected_driver_config);
+    runtime.unload("templated-model").await.unwrap();
+    assert!(process_gone(info.pid));
+    let driver = info.driver.expect("driver process info");
+    assert!(process_gone(driver.pid));
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn load_rejects_template_render_failures_before_starting_processes() {
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let engine_target = temp
+        .path()
+        .join("run")
+        .join("bad-model")
+        .join("engine")
+        .join("bad.yaml");
+    let (driver_port, engine_port) = unused_ports();
+    let mut request = load_request(
+        "bad-model",
+        dummy_engine(None, 5, 1),
+        Some(driver_port),
+        &temp,
+    );
+    request.engine_port = Some(engine_port);
+    request.engine_template = Some(TemplateSource {
+        target: "bad.yaml".to_string(),
+        content: "{{ missing_variable }}".to_string(),
+    });
+    request.driver = Some(driver_load_request(vec![
+        "-c".to_string(),
+        "exec sleep 30".to_string(),
+    ]));
+    let error = runtime.load(request).await.unwrap_err();
+    let display = error.to_string();
+    assert!(
+        display.starts_with("command for model `bad-model` is invalid: "),
+        "unexpected message: {display}"
+    );
+    assert!(
+        display.contains("failed to render config template"),
+        "unexpected message: {display}"
+    );
+    assert!(
+        display.contains("undefined"),
+        "unexpected message: {display}"
+    );
+    match error {
+        RuntimeError::Command { model, message } => {
+            assert_eq!(model, "bad-model");
+            assert!(message.contains("undefined"));
+        }
+        other => panic!("expected Command error, got {other:?}"),
+    }
+    assert!(!engine_target.exists());
+    assert!(
+        !temp
+            .path()
+            .join("run")
+            .join("bad-model")
+            .join("engine")
+            .exists()
+    );
+    assert!(!temp.path().join("logs").join("bad-model.log").exists());
+    assert!(
+        !temp
+            .path()
+            .join("logs")
+            .join("bad-model.driver.log")
+            .exists()
+    );
+    assert!(runtime.list().await.is_empty());
+
+    let syntax_engine_target = temp
+        .path()
+        .join("run")
+        .join("syntax-model")
+        .join("engine")
+        .join("ok.yaml");
+    let syntax_driver_target = temp
+        .path()
+        .join("run")
+        .join("syntax-model")
+        .join("driver")
+        .join("broken.yaml");
+    let (driver_port, engine_port) = unused_ports();
+    let mut request = load_request(
+        "syntax-model",
+        dummy_engine(None, 5, 1),
+        Some(driver_port),
+        &temp,
+    );
+    request.engine_port = Some(engine_port);
+    request.engine_template = Some(TemplateSource {
+        target: "ok.yaml".to_string(),
+        content: "ok".to_string(),
+    });
+    let mut driver = driver_load_request(vec!["-c".to_string(), "exec sleep 30".to_string()]);
+    driver.ready_path = None;
+    driver.template = Some(TemplateSource {
+        target: "broken.yaml".to_string(),
+        content: "{% if %}".to_string(),
+    });
+    request.driver = Some(driver);
+    let error = runtime.load(request).await.unwrap_err();
+    let display = error.to_string();
+    assert!(
+        display.contains("failed to render config template"),
+        "unexpected message: {display}"
+    );
+    assert!(
+        display.contains("syntax error"),
+        "unexpected message: {display}"
+    );
+    assert!(!syntax_engine_target.exists());
+    assert!(!syntax_driver_target.exists());
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn driver_ready_timeout_cleans_up_engine_and_driver() {
+    let engine_server = MockServer::start().await;
+    mount_health(&engine_server).await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let engine_pid_file = temp.path().join("engine.pid");
+    let driver_pid_file = temp.path().join("driver.pid");
+    let engine_script = format!("echo $$ > '{}'; exec sleep 30", engine_pid_file.display());
+    let driver_script = format!("echo $$ > '{}'; exec sleep 30", driver_pid_file.display());
+    let mut request = load_request(
+        "timeout-model",
+        fixture_engine(
+            &["/bin/sh", "-c", engine_script.as_str()],
+            Some("/health"),
+            5,
+            1,
+        ),
+        Some(unused_port()),
+        &temp,
+    );
+    request.engine_port = Some(engine_server.address().port());
+    let mut driver = driver_load_request(vec!["-c".to_string(), driver_script]);
+    driver.ready_path = None;
+    driver.ready_timeout_secs = Some(1);
+    request.driver = Some(driver);
+    let error = runtime.load(request).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "process for model `timeout-model` did not become ready within 1 seconds"
+    );
+    match error {
+        RuntimeError::ReadyTimeout {
+            model,
+            timeout_secs,
+        } => {
+            assert_eq!(model, "timeout-model");
+            assert_eq!(timeout_secs, 1);
+        }
+        other => panic!("expected ReadyTimeout error, got {other:?}"),
+    }
+    let engine_pid = read_pid_file(&engine_pid_file).await;
+    let driver_pid = read_pid_file(&driver_pid_file).await;
+    assert!(process_gone(engine_pid));
+    assert!(process_gone(driver_pid));
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn engine_ready_timeout_does_not_spawn_driver() {
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let (driver_port, engine_port) = unused_ports();
+    let engine_pid_file = temp.path().join("engine.pid");
+    let driver_marker = temp.path().join("driver-started.txt");
+    let engine_script = format!("echo $$ > '{}'; exec sleep 30", engine_pid_file.display());
+    let driver_script = format!(
+        "printf started > '{}'; exec sleep 30",
+        driver_marker.display()
+    );
+    let mut request = load_request(
+        "engine-timeout-model",
+        fixture_engine(&["/bin/sh", "-c", engine_script.as_str()], None, 1, 1),
+        Some(driver_port),
+        &temp,
+    );
+    request.engine_port = Some(engine_port);
+    let mut driver = driver_load_request(vec!["-c".to_string(), driver_script]);
+    driver.ready_path = None;
+    driver.ready_timeout_secs = Some(1);
+    request.driver = Some(driver);
+    let error = runtime.load(request).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "process for model `engine-timeout-model` did not become ready within 1 seconds"
+    );
+    let engine_pid = read_pid_file(&engine_pid_file).await;
+    assert!(process_gone(engine_pid));
+    assert!(!driver_marker.exists());
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn dead_driver_is_cleaned_up_with_engine_on_list_and_chat() {
+    let engine_server = MockServer::start().await;
+    let driver_server = MockServer::start().await;
+    mount_health(&engine_server).await;
+    mount_health(&driver_server).await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut request = load_request(
+        "crash-model",
+        fixture_engine(&["/bin/sh", "-c", "exec sleep 30"], Some("/health"), 5, 1),
+        Some(driver_server.address().port()),
+        &temp,
+    );
+    request.engine_port = Some(engine_server.address().port());
+    request.driver = Some(driver_load_request(vec![
+        "-c".to_string(),
+        "exec sleep 30".to_string(),
+    ]));
+    let info = runtime.load(request).await.unwrap();
+    let driver = info.driver.clone().expect("driver process info");
+    assert!(!process_gone(info.pid));
+    assert!(!process_gone(driver.pid));
+    kill(Pid::from_raw(driver.pid as i32), Signal::SIGTERM).unwrap();
+    assert!(wait_for_model_count(&runtime, 0).await.is_empty());
+    assert!(process_gone(driver.pid));
+    assert!(process_gone(info.pid));
+    let result = runtime
+        .chat("crash-model", &json!({"model": "crash-model"}))
+        .await;
+    assert_eq!(not_loaded_model(result), "crash-model");
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn max_in_flight_limits_concurrent_chats() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let completion = json!({"choices": [{"message": {"content": "hi"}}]});
+    mount_chat_json(&server, completion.clone()).await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.lifecycle.max_in_flight = Some(1);
+    let info = runtime
+        .load(load_request(
+            "limited-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let body = json!({"model": "limited-model", "messages": []});
+    let invalid = runtime
+        .chat("limited-model", &json!(["not", "an", "object"]))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(invalid, RuntimeError::Upstream { .. }));
+    let first = runtime.chat("limited-model", &body).await.unwrap();
+    let busy = runtime.chat("limited-model", &body).await.err().unwrap();
+    assert_eq!(
+        busy.to_string(),
+        "engine for model `limited-model` is busy (max_in_flight reached)"
+    );
+    match busy {
+        RuntimeError::Busy { model } => assert_eq!(model, "limited-model"),
+        other => panic!("expected Busy error, got {other:?}"),
+    }
+    let (response, permit) = first.into_parts();
+    assert!(permit.is_some());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let echoed = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(echoed, completion);
+    drop(permit);
+    let third = runtime.chat("limited-model", &body).await.unwrap();
+    let (third_response, third_permit) = third.into_parts();
+    assert!(third_permit.is_some());
+    assert_eq!(third_response.status(), reqwest::StatusCode::OK);
+    drop(third_permit);
+    runtime.unload("limited-model").await.unwrap();
+    assert!(process_gone(info.pid));
+}
+
+#[tokio::test]
+async fn driver_spawn_failure_cleans_up_engine() {
+    let engine_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(300)))
+        .mount(&engine_server)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let engine_pid_file = temp.path().join("engine.pid");
+    let engine_script = format!("echo $$ > '{}'; exec sleep 30", engine_pid_file.display());
+    let mut request = load_request(
+        "spawn-model",
+        fixture_engine(
+            &["/bin/sh", "-c", engine_script.as_str()],
+            Some("/health"),
+            5,
+            1,
+        ),
+        Some(unused_port()),
+        &temp,
+    );
+    request.engine_port = Some(engine_server.address().port());
+    let mut driver = driver_load_request(vec!["-c".to_string(), "exec sleep 30".to_string()]);
+    driver.entrypoint = temp.path().join("missing-driver-bin");
+    request.driver = Some(driver);
+    let error = runtime.load(request).await.unwrap_err();
+    match error {
+        RuntimeError::Spawn { model, .. } => assert_eq!(model, "spawn-model"),
+        other => panic!("expected Spawn error, got {other:?}"),
+    }
+    let engine_pid = read_pid_file(&engine_pid_file).await;
+    assert!(process_gone(engine_pid));
+    assert!(runtime.list().await.is_empty());
 }
