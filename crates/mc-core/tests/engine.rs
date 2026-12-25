@@ -1,0 +1,413 @@
+use mc_core::config::ConfigError;
+use mc_core::config::ValidationIssue;
+use mc_core::config::parse_toml;
+use mc_core::engine::EngineDefinition;
+use mc_core::engine::ParamType;
+use mc_core::engine::Protocol;
+use mc_core::engine::VersionSchemeName;
+use mc_core::model::Task;
+use toml::Value;
+
+const VALID_ENGINE: &str = r#"
+schema = 1
+name = "llama.cpp"
+description = "llama.cpp server (GGUF)"
+tasks = ["chat", "embedding"]
+protocol = "openai-http"
+version_scheme = "llama-build"
+prefer = ["cuda", "rocm", "metal", "cpu"]
+
+[exec]
+command = ["{engine.bin}", "-m", "{model.primary}", "--host", "{host}", "--port", "{port}"]
+args = []
+
+[params.ctx_size]
+type = "integer"
+default = 4096
+min = 512
+flag = "--ctx-size"
+
+[params.n_gpu_layers]
+type = "integer"
+default = 999
+flag = "-ngl"
+
+[lifecycle]
+ready_path = "/health"
+ready_timeout_secs = 120
+shutdown_grace_secs = 10
+max_in_flight = 1
+
+[resources]
+min_vram = "4GiB"
+"#;
+
+fn engine_with_tables(tables: &str) -> Result<EngineDefinition, ConfigError> {
+    let input = format!(
+        "schema = 1\nname = \"llama.cpp\"\ntasks = [\"chat\"]\nprotocol = \"openai-http\"\n\n[exec]\ncommand = [\"llama-server\"]\n{tables}"
+    );
+    parse_toml(&input)
+}
+
+fn engine_with_top(top: &str, tables: &str) -> Result<EngineDefinition, ConfigError> {
+    let input = format!(
+        "schema = 1\nname = \"llama.cpp\"\ntasks = [\"chat\"]\nprotocol = \"openai-http\"\n{top}\n[exec]\ncommand = [\"llama-server\"]\n{tables}"
+    );
+    parse_toml(&input)
+}
+
+fn engine_with_param(spec: &str) -> Result<EngineDefinition, ConfigError> {
+    let tables = format!("\n[params.ctx]\n{spec}\n");
+    engine_with_tables(&tables)
+}
+
+fn expect_issues(result: Result<EngineDefinition, ConfigError>) -> Vec<ValidationIssue> {
+    match result {
+        Err(ConfigError::Validation(issues)) => issues,
+        other => panic!("expected validation error, got {other:?}"),
+    }
+}
+
+fn expect_parse_error(result: Result<EngineDefinition, ConfigError>) -> String {
+    match result {
+        Err(ConfigError::Parse(error)) => error.to_string(),
+        other => panic!("expected parse error, got {other:?}"),
+    }
+}
+
+fn assert_issue(issues: &[ValidationIssue], path: &str, needle: &str) {
+    let matches = |issue: &ValidationIssue| issue.path == path && issue.message.contains(needle);
+    let found = issues.iter().any(matches);
+    assert!(
+        found,
+        "missing issue at `{path}` containing `{needle}`: {issues:?}"
+    );
+}
+
+#[test]
+fn valid_engine_fixture_parses() {
+    let engine = parse_toml::<EngineDefinition>(VALID_ENGINE).unwrap();
+    assert_eq!(engine.schema, 1);
+    assert_eq!(engine.name, "llama.cpp");
+    assert_eq!(
+        engine.description.as_deref(),
+        Some("llama.cpp server (GGUF)")
+    );
+    assert_eq!(engine.tasks.len(), 2);
+    assert_eq!(engine.tasks[0], Task::Chat);
+    assert_eq!(engine.tasks[1], Task::Embedding);
+    assert_eq!(engine.protocol, Protocol::OpenaiHttp);
+    assert_eq!(engine.version_scheme, VersionSchemeName::LlamaBuild);
+    assert_eq!(engine.prefer.len(), 4);
+    assert_eq!(engine.prefer[0], "cuda");
+    assert_eq!(engine.prefer[3], "cpu");
+    assert_eq!(engine.driver, None);
+    assert_eq!(engine.exec.command.len(), 7);
+    assert_eq!(engine.exec.command[0], "{engine.bin}");
+    assert_eq!(engine.exec.command[6], "{port}");
+    assert!(engine.exec.args.is_empty());
+    assert_eq!(engine.params.len(), 2);
+    let ctx = &engine.params["ctx_size"];
+    assert_eq!(ctx.r#type, ParamType::Integer);
+    assert_eq!(ctx.default, Some(Value::Integer(4096)));
+    assert_eq!(ctx.min, Some(512));
+    assert_eq!(ctx.max, None);
+    assert_eq!(ctx.values, None);
+    assert_eq!(ctx.flag.as_deref(), Some("--ctx-size"));
+    let layers = &engine.params["n_gpu_layers"];
+    assert_eq!(layers.default, Some(Value::Integer(999)));
+    assert_eq!(layers.flag.as_deref(), Some("-ngl"));
+    assert_eq!(engine.lifecycle.ready_path.as_deref(), Some("/health"));
+    assert_eq!(engine.lifecycle.ready_timeout_secs, Some(120));
+    assert_eq!(engine.lifecycle.shutdown_grace_secs, Some(10));
+    assert_eq!(engine.lifecycle.max_in_flight, Some(1));
+    assert_eq!(engine.resources.min_vram.as_deref(), Some("4GiB"));
+    assert_eq!(engine.resources.gpu, None);
+}
+
+#[test]
+fn minimal_engine_uses_defaults() {
+    let input = "schema = 1\nname = \"example\"\ntasks = [\"chat\"]\nprotocol = \"cli\"\n\n[exec]\ncommand = [\"example-bin\"]\n";
+    let engine = parse_toml::<EngineDefinition>(input).unwrap();
+    assert_eq!(engine.description, None);
+    assert_eq!(engine.protocol, Protocol::Cli);
+    assert_eq!(engine.version_scheme, VersionSchemeName::Semver);
+    assert!(engine.prefer.is_empty());
+    assert_eq!(engine.driver, None);
+    assert_eq!(engine.exec.command.len(), 1);
+    assert_eq!(engine.exec.command[0], "example-bin");
+    assert!(engine.exec.args.is_empty());
+    assert!(engine.params.is_empty());
+    assert_eq!(engine.lifecycle.ready_path, None);
+    assert_eq!(engine.lifecycle.ready_timeout_secs, None);
+    assert_eq!(engine.lifecycle.shutdown_grace_secs, None);
+    assert_eq!(engine.lifecycle.max_in_flight, None);
+    assert_eq!(engine.resources.gpu, None);
+    assert_eq!(engine.resources.min_vram, None);
+}
+
+#[test]
+fn engine_schema_must_be_one() {
+    let input = "schema = 2\nname = \"example\"\ntasks = [\"chat\"]\nprotocol = \"cli\"\n\n[exec]\ncommand = [\"bin\"]\n";
+    let issues = expect_issues(parse_toml::<EngineDefinition>(input));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "schema", "must be 1");
+}
+
+#[test]
+fn engine_accepts_every_protocol_value() {
+    let cases = [
+        ("openai-http", Protocol::OpenaiHttp),
+        ("systemone-http", Protocol::SystemoneHttp),
+        ("comfyui-http", Protocol::ComfyuiHttp),
+        ("cli", Protocol::Cli),
+    ];
+    for (raw, expected) in cases {
+        let input = format!(
+            "schema = 1\nname = \"example\"\ntasks = [\"chat\"]\nprotocol = \"{raw}\"\n\n[exec]\ncommand = [\"bin\"]\n"
+        );
+        let engine = parse_toml::<EngineDefinition>(&input).unwrap();
+        assert_eq!(engine.protocol, expected);
+    }
+    let input = "schema = 1\nname = \"example\"\ntasks = [\"chat\"]\nprotocol = \"grpc\"\n\n[exec]\ncommand = [\"bin\"]\n";
+    let message = expect_parse_error(parse_toml::<EngineDefinition>(input));
+    assert!(message.contains("grpc"), "unexpected message: {message}");
+}
+
+#[test]
+fn engine_accepts_every_version_scheme_value() {
+    let engine = engine_with_top("version_scheme = \"semver\"", "").unwrap();
+    assert_eq!(engine.version_scheme, VersionSchemeName::Semver);
+    let engine = engine_with_top("version_scheme = \"llama-build\"", "").unwrap();
+    assert_eq!(engine.version_scheme, VersionSchemeName::LlamaBuild);
+    let message = expect_parse_error(engine_with_top("version_scheme = \"calver\"", ""));
+    assert!(message.contains("calver"), "unexpected message: {message}");
+}
+
+#[test]
+fn engine_rejects_unknown_fields_in_every_table() {
+    let message = expect_parse_error(engine_with_top("bogus = 1", ""));
+    assert!(message.contains("bogus"), "unexpected message: {message}");
+    let input = "schema = 1\nname = \"example\"\ntasks = [\"chat\"]\nprotocol = \"cli\"\n\n[exec]\ncommand = [\"bin\"]\nbogus = 1\n";
+    let message = expect_parse_error(parse_toml::<EngineDefinition>(input));
+    assert!(message.contains("bogus"), "unexpected message: {message}");
+    for section in ["driver", "lifecycle", "resources"] {
+        let tables = format!("\n[{section}]\nbogus = 1\n");
+        let message = expect_parse_error(engine_with_tables(&tables));
+        assert!(message.contains("bogus"), "unexpected message: {message}");
+    }
+    let message = expect_parse_error(engine_with_param("type = \"integer\"\nbogus = 1"));
+    assert!(message.contains("bogus"), "unexpected message: {message}");
+}
+
+#[test]
+fn engine_name_tasks_and_description_are_validated() {
+    let input = "schema = 1\nname = \"Bad Name\"\ntasks = []\nprotocol = \"cli\"\n\n[exec]\ncommand = [\"bin\"]\n";
+    let issues = expect_issues(parse_toml::<EngineDefinition>(input));
+    assert_eq!(issues.len(), 2);
+    assert_issue(&issues, "name", "identifier");
+    assert_issue(&issues, "tasks", "empty");
+    let input = "schema = 1\nname = \"example\"\ntasks = [\"chat\", \"chat\"]\nprotocol = \"cli\"\n\n[exec]\ncommand = [\"bin\"]\n";
+    let issues = expect_issues(parse_toml::<EngineDefinition>(input));
+    assert_issue(&issues, "tasks[1]", "duplicate");
+    let issues = expect_issues(engine_with_top("description = \"   \"", ""));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "description", "blank");
+    let message = expect_parse_error(engine_with_top("description = 1", ""));
+    assert!(!message.is_empty());
+}
+
+#[test]
+fn prefer_list_is_validated() {
+    let engine = engine_with_top("prefer = [\"cuda\", \"cpu\"]", "").unwrap();
+    assert_eq!(engine.prefer.len(), 2);
+    assert_eq!(engine.prefer[1], "cpu");
+    let issues = expect_issues(engine_with_top(
+        "prefer = [\"Bad\", \"cuda\", \"cuda\"]",
+        "",
+    ));
+    assert_eq!(issues.len(), 2);
+    assert_issue(&issues, "prefer[0]", "identifier");
+    assert_issue(&issues, "prefer[2]", "duplicate");
+}
+
+#[test]
+fn driver_requirement_is_validated() {
+    let tables = "\n[driver]\nname = \"polystrata-go\"\nversion = \">=0.4, <0.6\"\n";
+    let engine = engine_with_tables(tables).unwrap();
+    let driver = engine.driver.unwrap();
+    assert_eq!(driver.name, "polystrata-go");
+    assert_eq!(driver.version.as_deref(), Some(">=0.4, <0.6"));
+    let engine = engine_with_tables("\n[driver]\nname = \"polystrata-go\"\n").unwrap();
+    assert_eq!(engine.driver.unwrap().version, None);
+    let issues = expect_issues(engine_with_tables("\n[driver]\nname = \"Bad!\"\n"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "driver.name", "identifier");
+    let issues = expect_issues(engine_with_tables(
+        "\n[driver]\nname = \"polystrata-go\"\nversion = \"not a requirement\"\n",
+    ));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "driver.version", "semver");
+    let issues = expect_issues(engine_with_tables(
+        "\n[driver]\nname = \"polystrata-go\"\nversion = \"  \"\n",
+    ));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "driver.version", "semver");
+}
+
+#[test]
+fn exec_config_is_validated() {
+    let input = "schema = 1\nname = \"example\"\ntasks = [\"chat\"]\nprotocol = \"cli\"\n";
+    let message = expect_parse_error(parse_toml::<EngineDefinition>(input));
+    assert!(message.contains("exec"), "unexpected message: {message}");
+    let input = "schema = 1\nname = \"example\"\ntasks = [\"chat\"]\nprotocol = \"cli\"\n\n[exec]\ncommand = []\n";
+    let issues = expect_issues(parse_toml::<EngineDefinition>(input));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "exec.command", "empty");
+    let input = "schema = 1\nname = \"example\"\ntasks = [\"chat\"]\nprotocol = \"cli\"\n\n[exec]\ncommand = [\"ok\", \"  \"]\nargs = [\"ok\", \"\"]\n";
+    let issues = expect_issues(parse_toml::<EngineDefinition>(input));
+    assert_eq!(issues.len(), 2);
+    assert_issue(&issues, "exec.command[1]", "blank");
+    assert_issue(&issues, "exec.args[1]", "blank");
+    let engine = engine_with_tables("").unwrap();
+    assert!(engine.exec.args.is_empty());
+}
+
+#[test]
+fn params_accept_every_type_with_matching_default() {
+    let engine =
+        engine_with_param("type = \"integer\"\ndefault = 1\nmin = 0\nmax = 2\nflag = \"--ctx\"")
+            .unwrap();
+    let ctx = &engine.params["ctx"];
+    assert_eq!(ctx.r#type, ParamType::Integer);
+    assert_eq!(ctx.min, Some(0));
+    assert_eq!(ctx.max, Some(2));
+    let engine = engine_with_param("type = \"string\"\ndefault = \"abc\"").unwrap();
+    assert_eq!(
+        engine.params["ctx"].default,
+        Some(Value::String("abc".to_string()))
+    );
+    let engine = engine_with_param("type = \"path\"\ndefault = \"/tmp/example\"").unwrap();
+    assert_eq!(engine.params["ctx"].r#type, ParamType::Path);
+    let engine = engine_with_param("type = \"boolean\"\ndefault = true").unwrap();
+    assert_eq!(engine.params["ctx"].default, Some(Value::Boolean(true)));
+    let engine =
+        engine_with_param("type = \"enum\"\nvalues = [\"a\", \"b\"]\ndefault = \"a\"").unwrap();
+    assert_eq!(engine.params["ctx"].values.as_ref().unwrap().len(), 2);
+    let engine = engine_with_param("type = \"list\"\ndefault = [\"a\", \"b\"]").unwrap();
+    assert_eq!(engine.params["ctx"].r#type, ParamType::List);
+}
+
+#[test]
+fn param_names_must_be_identifiers() {
+    let tables = "\n[params.Bad]\ntype = \"integer\"\n";
+    let issues = expect_issues(engine_with_tables(tables));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.Bad", "identifier");
+}
+
+#[test]
+fn integer_params_reject_bad_defaults_and_bounds() {
+    let issues = expect_issues(engine_with_param("type = \"integer\"\ndefault = \"4096\""));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.default", "integer");
+    let issues = expect_issues(engine_with_param("type = \"integer\"\ndefault = 4096.0"));
+    assert_issue(&issues, "params.ctx.default", "integer");
+    let issues = expect_issues(engine_with_param("type = \"integer\"\nmin = 10\nmax = 5"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.min", "less than or equal");
+    let issues = expect_issues(engine_with_param("type = \"string\"\nmin = 1\nmax = 2"));
+    assert_eq!(issues.len(), 2);
+    assert_issue(&issues, "params.ctx.min", "integer");
+    assert_issue(&issues, "params.ctx.max", "integer");
+}
+
+#[test]
+fn enum_params_require_unique_non_empty_values() {
+    let issues = expect_issues(engine_with_param("type = \"enum\""));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.values", "non-empty");
+    let issues = expect_issues(engine_with_param("type = \"enum\"\nvalues = []"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.values", "non-empty");
+    let issues = expect_issues(engine_with_param(
+        "type = \"enum\"\nvalues = [\"a\", \"a\"]",
+    ));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.values[1]", "duplicate");
+    let issues = expect_issues(engine_with_param("type = \"enum\"\nvalues = [\"\", \"a\"]"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.values[0]", "blank");
+    let issues = expect_issues(engine_with_param(
+        "type = \"enum\"\nvalues = [\"a\", \"b\"]\ndefault = \"c\"",
+    ));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.default", "values");
+    let issues = expect_issues(engine_with_param(
+        "type = \"enum\"\nvalues = [\"a\", \"b\"]\ndefault = 1",
+    ));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.default", "values");
+}
+
+#[test]
+fn non_enum_params_must_not_provide_values() {
+    let issues = expect_issues(engine_with_param("type = \"string\"\nvalues = [\"a\"]"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.values", "enum");
+}
+
+#[test]
+fn param_defaults_must_match_type() {
+    let cases = [
+        ("type = \"string\"\ndefault = 1", "string"),
+        ("type = \"path\"\ndefault = true", "path"),
+        ("type = \"boolean\"\ndefault = \"true\"", "boolean"),
+        ("type = \"list\"\ndefault = \"a\"", "array"),
+    ];
+    for (spec, needle) in cases {
+        let issues = expect_issues(engine_with_param(spec));
+        assert_eq!(issues.len(), 1, "spec: {spec}");
+        assert_issue(&issues, "params.ctx.default", needle);
+    }
+}
+
+#[test]
+fn param_flag_must_not_be_blank() {
+    let issues = expect_issues(engine_with_param("type = \"integer\"\nflag = \"  \""));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "params.ctx.flag", "blank");
+}
+
+#[test]
+fn param_rejects_unknown_type_and_unknown_field() {
+    let message = expect_parse_error(engine_with_param("type = \"float\""));
+    assert!(message.contains("float"), "unexpected message: {message}");
+    let message = expect_parse_error(engine_with_param("type = \"integer\"\nextra = 1"));
+    assert!(message.contains("extra"), "unexpected message: {message}");
+}
+
+#[test]
+fn lifecycle_values_must_be_positive_and_non_blank() {
+    let issues = expect_issues(engine_with_tables("\n[lifecycle]\nready_path = \"\"\n"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "lifecycle.ready_path", "blank");
+    let tables =
+        "\n[lifecycle]\nready_timeout_secs = 0\nshutdown_grace_secs = 0\nmax_in_flight = 0\n";
+    let issues = expect_issues(engine_with_tables(tables));
+    assert_eq!(issues.len(), 3);
+    assert_issue(&issues, "lifecycle.ready_timeout_secs", "greater than 0");
+    assert_issue(&issues, "lifecycle.shutdown_grace_secs", "greater than 0");
+    assert_issue(&issues, "lifecycle.max_in_flight", "greater than 0");
+    let message = expect_parse_error(engine_with_tables(
+        "\n[lifecycle]\nready_timeout_secs = -1\n",
+    ));
+    assert!(!message.is_empty());
+}
+
+#[test]
+fn engine_resources_min_vram_is_validated() {
+    let issues = expect_issues(engine_with_tables("\n[resources]\nmin_vram = \"  \"\n"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "resources.min_vram", "blank");
+}
