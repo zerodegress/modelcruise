@@ -8,27 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Rust workspace with strict TOML schemas for model, engine, package, registry, source, and model lock definitions, plus engine package resolution.
-- Offline registry linting with `mc source lint` (human-readable and JSON output).
-- HTTP service `mc serve` with health and status endpoints.
-- Unified model sources using `hf://`, `ms://`, `https://`, and `file:///` URIs, with file filtering, checksum verification, content-addressed blob storage, and model locks.
-- Git registry source management with `mc source add`, `list`, `update`, and `remove`.
-- Engine package installation and listing with `mc engine install` and `mc engine list`.
-- Model management with `mc pull`, `mc create -f`, `mc list`, `mc show`, and `mc rm`.
-- llama.cpp runtime management with `mc run`, `mc load`, `mc unload`, and `mc ps`.
-- OpenAI-compatible `POST /v1/chat/completions` with SSE streaming when `stream` is `true`.
-- Management API under `/api/v1` for sources, engines, models, and running processes.
-- External driver package management with `mc driver install`, `mc driver list`, and `mc driver show`.
-- Engine inspection with `mc engine show`, and installed package management with `mc package list` and `mc package remove`; removal is refused while a stored model lock references the package.
-- Engine package installation now supports engines that require an external driver.
-- Model pulls and locks include the selected driver package, and `mc pull`, `mc load`, and `mc ps` report driver details.
-- Config templates declared by engine definitions and driver packages are rendered at runtime and passed to commands through the `{config}` placeholder.
-- Driver and engine processes are supervised together and cleaned up on unload, failure, or shutdown.
-- Per-model chat concurrency limits with `lifecycle.max_in_flight`; requests over the limit return HTTP 429.
-- Management API routes for driver packages and installed packages under `/api/v1`.
-- `POST /v1/embeddings` and `POST /v1/rerank` endpoints for models that declare the embedding and rerank tasks.
-- System One decision endpoint `POST /v1/decisions` (alias `POST /v1/systemone`) for models that declare the decision task: `state` and `questions` (`noul`, `choice`, `score`) return `answers`.
-- Model tasks are validated against engine tasks and protocol during pull and load; runtime inference supports `openai-http` (chat, embedding, rerank) and `systemone-http` (decision).
-- Each inference request requires the model to declare the requested task; otherwise HTTP 400 is returned.
-- `max_in_flight` concurrency limits now apply to all inference requests for a model, shared across chat, embedding, rerank, and decision, returning HTTP 429 when reached.
-- Idle models are automatically unloaded after the engine's optional `[lifecycle] idle_timeout_secs` period (disabled by default); in-flight and streaming inference requests are not interrupted, and the next inference request reloads the model automatically.
+- **Core schemas & resolution**: Rust workspace (`mc-core`, `mc-store`, `mc-sources`, `mc-engines`, `mc-runtime`, `mc-app`, `mc-api`, `mc-cli`) with strict `schema = 1` TOML manifests (`registry`, `model`, `engine`, `package`, `sources`, and `model.lock.json`), `semver` and `llama-build` version schemes, and deterministic engine/driver package resolution.
+- **Registry sources & linting**: Git registry source management (`mc source add`, `list`, `update`, `remove`) and offline registry validation (`mc source lint` with human-readable and `--json` output).
+- **Model sources & storage**: Unified model source URIs (`hf://`, `ms://`, `https://`, `file:///`) with glob filtering, SHA-256 verification, atomic writes, content-addressed blob storage, and model locks (`mc pull`, `mc create -f`, `mc list`, `mc show`, `mc rm`).
+- **Engine, driver, and package management**: Install, inspect, and remove engine and driver packages (`mc engine install/list/show`, `mc driver install/list/show`, `mc package list/remove`); package removal is refused while referenced by a stored model lock, and `mc pull`, `mc load`, and `mc ps` include driver details.
+- **Config templates & process supervision**: MiniJinja config templates declared by engine definitions and driver packages rendered at runtime via `{config}`, with supervised driver and engine process groups cleaned up on unload, failure, or shutdown (`mc load`, `mc unload`, `mc ps`, `mc run`).
+- **Lifecycle controls**:
+  - Per-model concurrency limiting via `[lifecycle] max_in_flight`, shared across all inference tasks (`chat`, `embedding`, `rerank`, `decision`), returning HTTP `429` when reached.
+  - Automatic idle model unloading via optional `[lifecycle] idle_timeout_secs` (disabled by default) without interrupting in-flight or streaming requests, with automatic reload on the next inference request.
+- **HTTP server & APIs**:
+  - `mc serve` with loopback-only enforcement, `GET /healthz`, `GET /api/v1/status`, and management routes under `/api/v1` (including NDJSON pull streaming and `?dry_run=true`).
+  - Inference endpoints: `POST /v1/chat/completions` (with SSE when `stream` is `true`), `POST /v1/embeddings`, `POST /v1/rerank` over `openai-http`, and `POST /v1/decisions` (alias `POST /v1/systemone`) over `systemone-http` for `noul`, `choice`, and `score` questions.
+  - Strict task/protocol validation at pull and load (`409 Conflict`) and per-request task gating at inference (`400 Bad Request`).
+- **Project documentation**: Rule-based `AGENTS.md` and reference documentation in `docs/architecture.md`, `docs/configuration.md`, and `docs/api.md`.

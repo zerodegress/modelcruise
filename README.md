@@ -1,135 +1,138 @@
 # ModelCruise
 
-ModelCruise is a multi-engine model runtime written in Rust with axum and tokio. Model, engine, and package definitions are written in TOML.
+English | [中文](README_ZH.md)
 
-## Status
+ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axum`, `tokio`, `clap`). Models, engines, and installable engine/driver packages are defined with strict TOML manifests and distributed through Git registries, with the filesystem as the single source of truth.
 
-M3 vertical slice. Only the following capabilities exist:
+**Documentation:** [Architecture](docs/architecture.md) · [Configuration & Registry](docs/configuration.md) · [HTTP API](docs/api.md) · [Changelog](CHANGELOG.md) · [Agent Rules](AGENTS.md)
 
-- Unified model source URIs: `hf://`, `ms://`, `https://`, and `file:///`.
-- Git registry sources.
-- External driver and engine package management with `mc engine install/list/show`, `mc driver install/list/show`, and `mc package list/remove`.
-- Model pull with lock, list, show, create, and remove.
-- Supervised driver and engine processes with cleanup on unload, failure, or shutdown, managed by `mc run`, `mc load`, `mc unload`, and `mc ps`.
-- Idle model unloading: when an engine sets `[lifecycle] idle_timeout_secs` (seconds, must be positive; disabled by default), an idle model is unloaded automatically; in-flight and streaming inference requests are not interrupted, and the next inference request auto-loads the model again.
-- Config templates declared by engine definitions and driver packages, rendered at runtime and passed to commands through the `{config}` placeholder.
-- Driver details in `mc load`, `mc ps`, and `mc pull` output.
-- Chat completions at `POST /v1/chat/completions` with SSE, embeddings at `POST /v1/embeddings`, and rerank at `POST /v1/rerank`.
-- System One decisions at `POST /v1/decisions` (alias `POST /v1/systemone`) with `state` and `questions` (`noul`, `choice`, `score`) returning `answers`.
-- Task gating: a model must declare the requested task or the request returns HTTP 400; model tasks must be supported by the engine tasks and protocol at pull and load.
-- A per-model `max_in_flight` limit applies to all inference requests and is shared across chat, embedding, rerank, and decision, returning HTTP 429 when reached.
-- Structured tasks are available over HTTP only; `mc run` remains chat-only.
-- Management API under `/api/v1`.
+## Capabilities
 
-Non-loopback binding is refused until authentication exists. The runtime supports `openai-http` (`chat`, `embedding`, `rerank`) and `systemone-http` (`decision`); other protocols and tasks are not yet supported. Package removal is refused while a stored model lock references the package.
+- **Git registries & offline linting**: Manage Git registry sources (`mc source add/list/update/remove`), load local registries (`--registry`, `MC_REGISTRY`, or `./registry.toml`), and validate registries offline with `mc source lint`.
+- **Unified model sources & content-addressed blobs**: Pull weights from `hf://`, `ms://`, `https://`, and `file:///` URIs with glob filtering, SHA-256 verification, deduplicated blob storage, and reproducible `model.lock.json` locks.
+- **Engine & external driver packages**: Install, inspect, and remove engine and driver packages (`mc engine`, `mc driver`, `mc package`). Package removal is refused while referenced by a stored model lock.
+- **Process group supervision & config templates**: Supervise engine and driver processes together with automatic cleanup on unload, crash, or shutdown; render MiniJinja config templates at runtime and pass them via `{config}`.
+- **Idle unloading & concurrency limits**:
+  - Optional `[lifecycle] idle_timeout_secs` (positive integer; disabled by default) automatically unloads idle models without interrupting in-flight or streaming requests, and auto-reloads on the next inference request.
+  - Optional `[lifecycle] max_in_flight` limits concurrent inference requests per model across all tasks, returning HTTP `429` when reached.
+- **Inference & management HTTP APIs**:
+  - OpenAI-compatible `POST /v1/chat/completions` (with SSE streaming), `POST /v1/embeddings`, and `POST /v1/rerank` over `openai-http`.
+  - System One decisions at `POST /v1/decisions` (alias `POST /v1/systemone`) with `state` and `questions` (`noul`, `choice`, `score`) returning `answers` over `systemone-http`.
+  - Strict task gating: models must declare the requested task (HTTP `400` otherwise), and model tasks must match the engine tasks and protocol at pull and load (HTTP `409` otherwise).
+  - Full management API under `/api/v1`.
 
-## Usage
+### Current Limitations
 
-Build:
+- **Loopback only**: `mc serve` refuses non-loopback bind addresses until authentication is implemented.
+- **Supported protocols and tasks**: Runtime inference supports `openai-http` (`chat`, `embedding`, `rerank`) and `systemone-http` (`decision`). Other schema-defined protocols (`comfyui-http`, `cli`) and tasks (`tts`, `asr`, `image_generation`, `video_generation`) are not yet runnable.
+- **Structured tasks are HTTP-only**: `mc run` supports `chat` only.
+- **Explicit installation**: Packages and weights are never downloaded implicitly during `load` or inference.
+
+## Quick Start
+
+### Build
 
 ```sh
 cargo build -p mc-cli
-```
-
-Show CLI help:
-
-```sh
 ./target/debug/mc --help
 ```
 
-Environment:
-
-- `MC_HOME`: data directory for the server.
-- `MC_SERVER`: management server base URL for CLI client commands (default `http://127.0.0.1:11434`).
-
-Start the server (default `127.0.0.1:11434`):
+### Start the Server
 
 ```sh
 ./target/debug/mc serve [--host 127.0.0.1] [--port 11434] [--registry path/to/registry]
 ```
 
-Manage git registry sources:
+### Environment Variables
+
+| Variable | Applies To | Default | Description |
+| --- | --- | --- | --- |
+| `MC_HOME` | `mc serve` | Platform user data dir + `modelcruise` | Server data directory (sources, models, packages, blobs, logs, runtime configs). |
+| `MC_SERVER` | CLI client commands | `http://127.0.0.1:11434` | Management and inference server base URL. |
+| `MC_REGISTRY` | `mc serve` | `./registry.toml` in CWD if present | Local registry directory used when `--registry` is not passed. |
+| `RUST_LOG` | `mc serve` | `info` | Tracing filter for server logs (written to stderr). |
+
+## CLI Reference
+
+Most management, inspection, and lint commands accept `--json` for machine-readable output.
+
+### Registry Sources
 
 ```sh
-./target/debug/mc source add example https://example.com/example/registry.git
-./target/debug/mc source list
-./target/debug/mc source update example
-./target/debug/mc source remove example
+mc source add <id> <git-url> [--ref <ref>] [--root <subdir>]
+mc source list
+mc source update [id]          # updates all sources when [id] is omitted
+mc source remove <id>
+mc source lint [path] [--json] # offline lint; path defaults to "."
 ```
 
-Lint a local registry (PATH defaults to the current directory):
+### Engines, Drivers, and Packages
 
 ```sh
-./target/debug/mc source lint path/to/registry
+mc engine install <name> [--variant <variant>] [--engine-version <req>]
+mc engine list
+mc engine show <name>
+
+mc driver install <name> [--version <semver-req>]
+mc driver list
+mc driver show <name>
+
+mc package list
+mc package remove <engine|driver> <name> <version>
 ```
 
-Install, show, and list engine packages:
+### Models
 
 ```sh
-./target/debug/mc engine install llama.cpp --variant cpu
-./target/debug/mc engine list
-./target/debug/mc engine show llama.cpp
+mc pull <name> [--dry-run]     # dry-run prints the resolution plan without writing
+mc create -f path/to/model.toml
+mc list
+mc show <name>
+mc rm <name>
 ```
 
-Install, list, and show driver packages:
+### Runtime and Chat
 
 ```sh
-./target/debug/mc driver install example-driver --version 1.0.0
-./target/debug/mc driver list
-./target/debug/mc driver show example-driver
+mc load <name>
+mc ps
+mc unload <name>
+mc run <name> --prompt "hello" # single-turn chat
+mc run <name>                  # interactive line-by-line SSE chat from stdin
 ```
 
-Manage installed packages:
+## Configuration Example
 
-```sh
-./target/debug/mc package list
-./target/debug/mc package remove driver example-driver 1.0.0
-```
-
-Manage models (model sources use `hf://`, `ms://`, `https://`, or `file:///` URIs):
-
-```sh
-./target/debug/mc pull example-model
-./target/debug/mc pull example-model --dry-run
-./target/debug/mc create -f path/to/model.toml
-./target/debug/mc list
-./target/debug/mc show example-model
-./target/debug/mc rm example-model
-```
-
-Run and manage loaded models:
-
-```sh
-./target/debug/mc run example-model --prompt "hello"
-./target/debug/mc load example-model
-./target/debug/mc ps
-./target/debug/mc unload example-model
-```
-
-Configure idle unloading in an engine definition:
+Configure lifecycle controls such as idle unloading and concurrency limits in `engines/<name>/engine.toml`:
 
 ```toml
 [lifecycle]
+ready_path = "/health"
+ready_timeout_secs = 120
+shutdown_grace_secs = 10
+max_in_flight = 4
 idle_timeout_secs = 300
 ```
 
-HTTP API:
+See [docs/configuration.md](docs/configuration.md) for the complete registry layout, TOML schemas (`registry.toml`, `model.toml`, `engine.toml`, `package.toml`, `sources.toml`), version schemes, command placeholders, and MiniJinja config templates.
 
-- `GET /healthz`, `GET /api/v1/status`
-- `/api/v1/sources`: list, add, update, and remove git registry sources
-- `/api/v1/engines`: list, show, and install engine packages
-- `/api/v1/drivers`: list, show, and install driver packages
-- `/api/v1/packages`: list and remove installed packages
-- `/api/v1/models`: list, show, create, pull (NDJSON stream), load, unload, and remove models
-- `GET /api/v1/ps`
-- `POST /v1/chat/completions` (requires the model's `chat` task; SSE when `stream` is `true`)
-- `POST /v1/embeddings` (requires the model's `embedding` task; forwarded to an `openai-http` upstream `/v1/embeddings`)
-- `POST /v1/rerank` (requires the model's `rerank` task; forwarded to an `openai-http` upstream `/v1/rerank`)
-- `POST /v1/decisions` and `POST /v1/systemone` (alias; requires the model's `decision` task; forwarded to a `systemone-http` upstream `/v1/systemone`)
-- Inference requests for a task the model does not declare return HTTP 400; HTTP 429 is returned when the model's `max_in_flight` limit is reached.
+## HTTP API Overview
 
-Run tests:
+- **Health & status**: `GET /healthz`, `GET /api/v1/status`
+- **Sources**: `GET/POST /api/v1/sources`, `POST /api/v1/sources/{id}/update`, `DELETE /api/v1/sources/{id}`
+- **Engines & drivers**: `GET /api/v1/engines`, `GET /api/v1/engines/{name}`, `POST /api/v1/engines/{name}/install`, `GET /api/v1/drivers`, `GET /api/v1/drivers/{name}`, `POST /api/v1/drivers/{name}/install`
+- **Packages**: `GET /api/v1/packages`, `DELETE /api/v1/packages/{kind}/{name}/{version}`
+- **Models & processes**: `GET/POST /api/v1/models`, `GET/DELETE /api/v1/models/{name}`, `POST /api/v1/models/pull` (`?dry_run=true` or NDJSON stream), `POST /api/v1/models/{name}/load`, `POST /api/v1/models/{name}/unload`, `GET /api/v1/ps`
+- **Inference**: `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/decisions` (alias `POST /v1/systemone`)
+
+See [docs/api.md](docs/api.md) for request/response payloads, streaming event formats, and error status codes.
+
+## Development and Testing
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+See [docs/architecture.md](docs/architecture.md) for the crate map and runtime design, and [AGENTS.md](AGENTS.md) for contributor and coding-agent rules.

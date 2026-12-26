@@ -1,135 +1,138 @@
 # ModelCruise
 
-ModelCruise 是用 Rust、axum 和 tokio 编写的多引擎模型运行时。模型、引擎和包的定义均使用 TOML。
+[English](README.md) | 中文
 
-## 状态
+ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多引擎模型运行时。模型、引擎以及可安装的引擎/驱动包均通过严格的 TOML 清单定义，并借助 Git registry 分发；项目不依赖数据库，以文件系统作为事实来源。
 
-M3 竖切阶段。当前仅具备以下能力：
+**文档导航：** [架构设计](docs/architecture.md) · [配置与 Registry 参考](docs/configuration.md) · [HTTP API 参考](docs/api.md) · [变更日志](CHANGELOG.md) · [Agent 开发规则](AGENTS.md)
 
-- 统一的模型源 URI：`hf://`、`ms://`、`https://` 和 `file:///`。
-- Git registry 源。
-- 外部 driver 与引擎包管理：`mc engine install/list/show`、`mc driver install/list/show` 和 `mc package list/remove`。
-- 模型拉取（含锁定）、列表、查看、创建与删除。
-- 受监督的 driver 与引擎进程，卸载、失败或关闭时清理，通过 `mc run`、`mc load`、`mc unload` 和 `mc ps` 管理。
-- 闲置模型卸载：引擎设置 `[lifecycle] idle_timeout_secs`（秒数，须为正；默认禁用）后，闲置模型会自动卸载；不会中断在途或流式推理请求，下一次推理请求会自动重新加载模型。
-- 引擎定义和 driver 包声明的配置模板，在运行时渲染并通过 `{config}` 占位符传给命令。
-- `mc load`、`mc ps` 和 `mc pull` 输出中的 driver 信息。
-- `POST /v1/chat/completions` 的聊天补全（支持 SSE）、`POST /v1/embeddings` 的 embedding 以及 `POST /v1/rerank` 的 rerank。
-- `POST /v1/decisions`（别名 `POST /v1/systemone`）的 System One 判别，携带 `state` 与 `questions`（`noul`、`choice`、`score`）并返回 `answers`。
-- 任务门控：模型必须声明所请求的任务，否则返回 HTTP 400；拉取和加载时，模型任务必须被引擎任务和协议支持。
-- 按模型生效的 `max_in_flight` 限制适用于所有推理请求，在 chat、embedding、rerank 和 decision 之间共享，达到上限时返回 HTTP 429。
-- 结构化任务仅通过 HTTP 使用；`mc run` 仍仅支持 chat。
-- `/api/v1` 下的管理 API。
+## 当前能力
 
-在鉴权实现前，拒绝绑定非回环地址。运行时支持 `openai-http`（`chat`、`embedding`、`rerank`）和 `systemone-http`（`decision`）；其他协议与任务暂不支持。当已保存的模型锁引用某个包时，拒绝删除该包。
+- **Git registry 与离线 Lint**：管理 Git registry 源（`mc source add/list/update/remove`），支持本地 registry（`--registry`、`MC_REGISTRY` 或当前目录下的 `./registry.toml`），并可通过 `mc source lint` 进行离线校验。
+- **统一模型源与内容寻址存储**：支持从 `hf://`、`ms://`、`https://` 和 `file:///` URI 拉取权重，提供 glob 文件过滤、SHA-256 校验、去重 blob 存储与可复现的 `model.lock.json` 锁定。
+- **引擎与外部 Driver 包管理**：通过 `mc engine`、`mc driver`、`mc package` 安装、查看和删除包。当已保存的模型锁引用某个包时，拒绝删除该包。
+- **进程组监督与配置模板**：将引擎与 driver 作为进程组统一监督，在卸载、崩溃或服务关闭时一并清理；运行时渲染 MiniJinja 配置模板并通过 `{config}` 占位符传给命令。
+- **闲置卸载与并发限制**：
+  - 引擎可选配置 `[lifecycle] idle_timeout_secs`（正整数秒；默认禁用），自动卸载闲置模型且不中断在途或流式推理请求；下一次推理请求到来时自动重新加载。
+  - 引擎可选配置 `[lifecycle] max_in_flight`，按模型限制总并发推理请求数（在 `chat`、`embedding`、`rerank`、`decision` 之间共享），达到上限时返回 HTTP `429`。
+- **推理与管理 HTTP API**：
+  - 基于 `openai-http` 提供 `POST /v1/chat/completions`（支持 SSE 流式）、`POST /v1/embeddings` 与 `POST /v1/rerank`。
+  - 基于 `systemone-http` 提供 `POST /v1/decisions`（别名 `POST /v1/systemone`）System One 判别接口，传入 `state` 与 `questions`（`noul`、`choice`、`score`）并返回 `answers`。
+  - 严格任务门控：模型未声明所请求任务时推理返回 HTTP `400`；拉取与加载时若模型任务不被引擎任务和协议支持则返回 HTTP `409`。
+  - `/api/v1` 下提供完整的管理 API。
 
-## 用法
+### 当前限制
 
-构建：
+- **仅允许回环地址**：在鉴权实现前，`mc serve` 拒绝绑定非回环地址。
+- **支持的协议与任务**：当前运行时支持 `openai-http`（`chat`、`embedding`、`rerank`）和 `systemone-http`（`decision`）；Schema 中定义的其余协议（`comfyui-http`、`cli`）与任务（`tts`、`asr`、`image_generation`、`video_generation`）暂不可运行。
+- **结构化任务仅限 HTTP**：`mc run` 仅支持 `chat`。
+- **显式安装**：`load` 和推理请求不会隐式联网下载包或模型权重。
+
+## 快速开始
+
+### 构建
 
 ```sh
 cargo build -p mc-cli
-```
-
-查看 CLI 帮助：
-
-```sh
 ./target/debug/mc --help
 ```
 
-环境变量：
-
-- `MC_HOME`：服务的数据目录。
-- `MC_SERVER`：CLI 客户端命令使用的管理服务基址（默认 `http://127.0.0.1:11434`）。
-
-启动服务（默认 `127.0.0.1:11434`）：
+### 启动服务
 
 ```sh
 ./target/debug/mc serve [--host 127.0.0.1] [--port 11434] [--registry path/to/registry]
 ```
 
-管理 Git registry 源：
+### 环境变量
+
+| 环境变量 | 适用范围 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `MC_HOME` | `mc serve` | 平台用户数据目录 + `modelcruise` | 服务数据目录（仓库缓存、模型、包、blob、日志与运行时配置）。 |
+| `MC_SERVER` | CLI 客户端命令 | `http://127.0.0.1:11434` | 管理与推理服务的基址 URL。 |
+| `MC_REGISTRY` | `mc serve` | 若当前目录存在 `./registry.toml` 则自动使用 | 未传入 `--registry` 时使用的本地 registry 目录。 |
+| `RUST_LOG` | `mc serve` | `info` | 服务端日志过滤级别（输出至 stderr）。 |
+
+## CLI 参考
+
+大多数管理、查询与 lint 命令均支持 `--json` 输出结构化 JSON。
+
+### Registry 源
 
 ```sh
-./target/debug/mc source add example https://example.com/example/registry.git
-./target/debug/mc source list
-./target/debug/mc source update example
-./target/debug/mc source remove example
+mc source add <id> <git-url> [--ref <ref>] [--root <subdir>]
+mc source list
+mc source update [id]          # updates all sources when [id] is omitted
+mc source remove <id>
+mc source lint [path] [--json] # offline lint; path defaults to "."
 ```
 
-对本地 registry 运行 lint（PATH 默认为当前目录）：
+### 引擎、Driver 与包
 
 ```sh
-./target/debug/mc source lint path/to/registry
+mc engine install <name> [--variant <variant>] [--engine-version <req>]
+mc engine list
+mc engine show <name>
+
+mc driver install <name> [--version <semver-req>]
+mc driver list
+mc driver show <name>
+
+mc package list
+mc package remove <engine|driver> <name> <version>
 ```
 
-安装、查看和列出引擎包：
+### 模型管理
 
 ```sh
-./target/debug/mc engine install llama.cpp --variant cpu
-./target/debug/mc engine list
-./target/debug/mc engine show llama.cpp
+mc pull <name> [--dry-run]     # dry-run prints the resolution plan without writing
+mc create -f path/to/model.toml
+mc list
+mc show <name>
+mc rm <name>
 ```
 
-安装、列出和查看 driver 包：
+### 运行时与对话
 
 ```sh
-./target/debug/mc driver install example-driver --version 1.0.0
-./target/debug/mc driver list
-./target/debug/mc driver show example-driver
+mc load <name>
+mc ps
+mc unload <name>
+mc run <name> --prompt "hello" # single-turn chat
+mc run <name>                  # interactive line-by-line SSE chat from stdin
 ```
 
-管理已安装的包：
+## 配置示例
 
-```sh
-./target/debug/mc package list
-./target/debug/mc package remove driver example-driver 1.0.0
-```
-
-管理模型（模型源使用 `hf://`、`ms://`、`https://` 或 `file:///` URI）：
-
-```sh
-./target/debug/mc pull example-model
-./target/debug/mc pull example-model --dry-run
-./target/debug/mc create -f path/to/model.toml
-./target/debug/mc list
-./target/debug/mc show example-model
-./target/debug/mc rm example-model
-```
-
-运行和管理已加载的模型：
-
-```sh
-./target/debug/mc run example-model --prompt "hello"
-./target/debug/mc load example-model
-./target/debug/mc ps
-./target/debug/mc unload example-model
-```
-
-在引擎定义中配置闲置卸载：
+在 `engines/<name>/engine.toml` 中配置生命周期控制（如闲置卸载与并发上限）：
 
 ```toml
 [lifecycle]
+ready_path = "/health"
+ready_timeout_secs = 120
+shutdown_grace_secs = 10
+max_in_flight = 4
 idle_timeout_secs = 300
 ```
 
-HTTP API：
+完整的 registry 目录结构、TOML Schema（`registry.toml`、`model.toml`、`engine.toml`、`package.toml`、`sources.toml`）、版本方案、命令占位符及 MiniJinja 配置模板请参见 [docs/configuration.md](docs/configuration.md)。
 
-- `GET /healthz`, `GET /api/v1/status`
-- `/api/v1/sources`：列出、添加、更新和删除 Git registry 源
-- `/api/v1/engines`：列出、查看和安装引擎包
-- `/api/v1/drivers`：列出、查看和安装 driver 包
-- `/api/v1/packages`：列出和删除已安装的包
-- `/api/v1/models`：列出、查看、创建、拉取（NDJSON 流）、加载、卸载和删除模型
-- `GET /api/v1/ps`
-- `POST /v1/chat/completions`（要求模型声明 `chat` 任务；`stream` 为 `true` 时使用 SSE）
-- `POST /v1/embeddings`（要求模型声明 `embedding` 任务；转发至 `openai-http` 上游的 `/v1/embeddings`）
-- `POST /v1/rerank`（要求模型声明 `rerank` 任务；转发至 `openai-http` 上游的 `/v1/rerank`）
-- `POST /v1/decisions` 与 `POST /v1/systemone`（别名；要求模型声明 `decision` 任务；转发至 `systemone-http` 上游的 `/v1/systemone`）
-- 模型未声明所请求任务时，推理请求返回 HTTP 400；达到模型的 `max_in_flight` 上限时返回 HTTP 429。
+## HTTP API 概览
 
-运行测试：
+- **健康与状态**：`GET /healthz`、`GET /api/v1/status`
+- **仓库源**：`GET/POST /api/v1/sources`、`POST /api/v1/sources/{id}/update`、`DELETE /api/v1/sources/{id}`
+- **引擎与 Driver**：`GET /api/v1/engines`、`GET /api/v1/engines/{name}`、`POST /api/v1/engines/{name}/install`、`GET /api/v1/drivers`、`GET /api/v1/drivers/{name}`、`POST /api/v1/drivers/{name}/install`
+- **已安装包**：`GET /api/v1/packages`、`DELETE /api/v1/packages/{kind}/{name}/{version}`
+- **模型与进程**：`GET/POST /api/v1/models`、`GET/DELETE /api/v1/models/{name}`、`POST /api/v1/models/pull`（`?dry_run=true` 或 NDJSON 流）、`POST /api/v1/models/{name}/load`、`POST /api/v1/models/{name}/unload`、`GET /api/v1/ps`
+- **推理接口**：`POST /v1/chat/completions`、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/decisions`（别名 `POST /v1/systemone`）
+
+请求/响应体、流式事件格式与错误状态码详见 [docs/api.md](docs/api.md)。
+
+## 开发与测试
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+关于 crate 划分与运行时设计请参见 [docs/architecture.md](docs/architecture.md)，贡献与 AI Agent 开发规范请参见 [AGENTS.md](AGENTS.md)。
