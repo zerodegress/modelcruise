@@ -88,7 +88,7 @@ min_vram = "4GiB"
 ### Fields
 
 - `tasks` (required, non-empty, unique): values in `chat`, `embedding`, `rerank`, `tts`, `asr`, `image_generation`, `video_generation`, `decision`.
-  - Currently runnable tasks: `chat`, `embedding`, `rerank`, `tts`, `asr` (`openai-http`) and `decision` (`systemone-http`).
+  - Currently runnable tasks: `chat`, `embedding`, `rerank`, `tts`, `asr` (`openai-http`), `decision` (`systemone-http`), and `image_generation`, `video_generation` (`comfyui-http`).
 - `aliases` (optional): unique identifiers, none equal to `name`.
 - `[engine]`:
   - `name` (required): engine identifier.
@@ -135,6 +135,7 @@ ready_timeout_secs = 120
 shutdown_grace_secs = 10
 max_in_flight = 1
 idle_timeout_secs = 300
+job_retention_secs = 86400
 
 [resources]
 min_vram = "4GiB"
@@ -157,7 +158,7 @@ min_vram = "4GiB"
 
 ### Reference Details
 
-- `protocol`: `openai-http` (supports `chat`, `embedding`, `rerank`, `tts`, `asr`), `systemone-http` (supports `decision`), `comfyui-http` (schema only), `cli` (schema only).
+- `protocol`: `openai-http` (supports `chat`, `embedding`, `rerank`, `tts`, `asr`), `systemone-http` (supports `decision`), `comfyui-http` (supports `image_generation`, `video_generation`), `cli` (schema only).
 - `version_scheme`:
   - `semver` (default): standard SemVer versions and requirements.
   - `llama-build`: versions like `b4500`; comma-separated comparators using `>=`, `>`, `<=`, `<`, `=` (e.g. `>=b4500, <b6000`).
@@ -171,8 +172,9 @@ min_vram = "4GiB"
   - `ready_path`: HTTP GET path polled until 2xx (when omitted, TCP connect readiness is used).
   - `ready_timeout_secs`: defaults to `60`.
   - `shutdown_grace_secs`: defaults to `10`.
-  - `max_in_flight`: per-model concurrency limit shared across all inference tasks.
+  - `max_in_flight`: per-model concurrency limit shared across all inference tasks, including generation jobs.
   - `idle_timeout_secs`: idle unload timeout in seconds (disabled when omitted).
+  - `job_retention_secs`: retention window in seconds for terminal generation jobs (`completed`, `failed`, `cancelled`) and their artifacts; defaults to `86400` when omitted. Expired jobs are cleaned lazily and by `POST /api/v1/prune` or `mc prune`.
 
 ## `package.toml`
 

@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - **Speech synthesis and transcription tasks**: `openai-http` engines can run `tts` and `asr` models through `POST /v1/audio/speech` (JSON) and `POST /v1/audio/transcriptions` (`multipart/form-data`), forwarding upstream audio responses and sharing per-model concurrency limits and idle unloading with other inference tasks.
+- **Image and video generation**: `comfyui-http` engines can run `image_generation` and `video_generation` models through `POST /v1/images/generations` (synchronous by default, or asynchronous with `Prefer: respond-async`) and `POST /v1/videos/generations` (always asynchronous), submitting a workflow to ComfyUI, polling progress, and downloading generated artifacts.
+- **Async generation jobs**: persistent job records and artifacts under `$MC_HOME/jobs`, job listing and inspection at `GET /v1/jobs` and `GET /v1/jobs/{id}`, SSE progress events at `GET /v1/jobs/{id}/events`, cancellation at `POST /v1/jobs/{id}/cancel`, artifact downloads at `GET /v1/jobs/{id}/files/{index}`, restart recovery that marks interrupted jobs failed, and retention cleanup through `[lifecycle] job_retention_secs` and `POST /api/v1/prune`.
+- **Job CLI**: `mc jobs list`, `mc jobs show`, `mc jobs follow`, `mc jobs cancel`, and `mc prune [--older-than <secs>]`, with `--json` output where applicable.
 
 ## [0.1.0] - 2026-12-26
 

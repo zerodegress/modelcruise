@@ -12,19 +12,21 @@ ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多�
 - **统一模型源与内容寻址存储**：支持从 `hf://`、`ms://`、`https://` 和 `file:///` URI 拉取权重，提供 glob 文件过滤、SHA-256 校验、去重 blob 存储与可复现的 `model.lock.json` 锁定。
 - **引擎与外部 Driver 包管理**：通过 `mc engine`、`mc driver`、`mc package` 安装、查看和删除包。当已保存的模型锁引用某个包时，拒绝删除该包。
 - **进程组监督与配置模板**：将引擎与 driver 作为进程组统一监督，在卸载、崩溃或服务关闭时一并清理；运行时渲染 MiniJinja 配置模板并通过 `{config}` 占位符传给命令。
+- **图像与视频生成作业**：`comfyui-http` 引擎可运行 `image_generation` 与 `video_generation` 模型。图像请求默认同步，携带 `Prefer: respond-async` 时异步执行；视频请求始终异步执行。作业通过 SSE 提供进度，支持取消、产物下载与保留期清理。
 - **闲置卸载与并发限制**：
   - 引擎可选配置 `[lifecycle] idle_timeout_secs`（正整数秒；默认禁用），自动卸载闲置模型且不中断在途或流式推理请求；下一次推理请求到来时自动重新加载。
-  - 引擎可选配置 `[lifecycle] max_in_flight`，按模型限制总并发推理请求数（在 `chat`、`embedding`、`rerank`、`tts`、`asr`、`decision` 之间共享），达到上限时返回 HTTP `429`。
+  - 引擎可选配置 `[lifecycle] max_in_flight`，按模型限制总并发推理请求数（在 `chat`、`embedding`、`rerank`、`tts`、`asr`、`image_generation`、`video_generation`、`decision` 之间共享），达到上限时返回 HTTP `429`。
 - **推理与管理 HTTP API**：
   - 基于 `openai-http` 提供 `POST /v1/chat/completions`（支持 SSE 流式）、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/audio/speech`（JSON）与 `POST /v1/audio/transcriptions`（`multipart/form-data`）。
   - 基于 `systemone-http` 提供 `POST /v1/decisions`（别名 `POST /v1/systemone`）System One 判别接口，传入 `state` 与 `questions`（`noul`、`choice`、`score`）并返回 `answers`。
+  - 基于 `comfyui-http` 提供 `POST /v1/images/generations` 与 `POST /v1/videos/generations`，支持持久化作业、`GET /v1/jobs/{id}/events` 的 SSE 进度流、取消与产物下载。
   - 严格任务门控：模型未声明所请求任务时推理返回 HTTP `400`；拉取与加载时若模型任务不被引擎任务和协议支持则返回 HTTP `409`。
   - `/api/v1` 下提供完整的管理 API。
 
 ### 当前限制
 
 - **仅允许回环地址**：在鉴权实现前，`mc serve` 拒绝绑定非回环地址。
-- **支持的协议与任务**：当前运行时支持 `openai-http`（`chat`、`embedding`、`rerank`、`tts`、`asr`）和 `systemone-http`（`decision`）；Schema 中定义的其余协议（`comfyui-http`、`cli`）与任务（`image_generation`、`video_generation`）暂不可运行。
+- **支持的协议与任务**：当前运行时支持 `openai-http`（`chat`、`embedding`、`rerank`、`tts`、`asr`）、`systemone-http`（`decision`）与 `comfyui-http`（`image_generation`、`video_generation`）；`cli` 协议仍仅限 Schema 定义。Schema 中定义的全部任务均已可运行。
 - **非对话任务仅限 HTTP**：`mc run` 仅支持 `chat`。
 - **显式安装**：`load` 和推理请求不会隐式联网下载包或模型权重。
 
@@ -101,9 +103,19 @@ mc run <name> --prompt "hello" # single-turn chat
 mc run <name>                  # interactive line-by-line SSE chat from stdin
 ```
 
+### 生成作业
+
+```sh
+mc jobs list
+mc jobs show <id>
+mc jobs follow <id>            # stream progress snapshots until the job finishes
+mc jobs cancel <id>
+mc prune [--older-than <secs>] # prune terminal jobs using their retention or an explicit window
+```
+
 ## 配置示例
 
-在 `engines/<name>/engine.toml` 中配置生命周期控制（如闲置卸载与并发上限）：
+在 `engines/<name>/engine.toml` 中配置生命周期控制（如闲置卸载、并发上限与作业保留期）：
 
 ```toml
 [lifecycle]
@@ -112,6 +124,7 @@ ready_timeout_secs = 120
 shutdown_grace_secs = 10
 max_in_flight = 4
 idle_timeout_secs = 300
+job_retention_secs = 86400
 ```
 
 完整的 registry 目录结构、TOML Schema（`registry.toml`、`model.toml`、`engine.toml`、`package.toml`、`sources.toml`）、版本方案、命令占位符及 MiniJinja 配置模板请参见 [docs/configuration.md](docs/configuration.md)。
@@ -123,7 +136,8 @@ idle_timeout_secs = 300
 - **引擎与 Driver**：`GET /api/v1/engines`、`GET /api/v1/engines/{name}`、`POST /api/v1/engines/{name}/install`、`GET /api/v1/drivers`、`GET /api/v1/drivers/{name}`、`POST /api/v1/drivers/{name}/install`
 - **已安装包**：`GET /api/v1/packages`、`DELETE /api/v1/packages/{kind}/{name}/{version}`
 - **模型与进程**：`GET/POST /api/v1/models`、`GET/DELETE /api/v1/models/{name}`、`POST /api/v1/models/pull`（`?dry_run=true` 或 NDJSON 流）、`POST /api/v1/models/{name}/load`、`POST /api/v1/models/{name}/unload`、`GET /api/v1/ps`
-- **推理接口**：`POST /v1/chat/completions`、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/audio/speech`、`POST /v1/audio/transcriptions`、`POST /v1/decisions`（别名 `POST /v1/systemone`）
+- **推理接口**：`POST /v1/chat/completions`、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/audio/speech`、`POST /v1/audio/transcriptions`、`POST /v1/images/generations`、`POST /v1/videos/generations`、`POST /v1/decisions`（别名 `POST /v1/systemone`）
+- **生成作业**：`GET /v1/jobs`、`GET /v1/jobs/{id}`、`GET /v1/jobs/{id}/events`（SSE）、`POST /v1/jobs/{id}/cancel`、`GET /v1/jobs/{id}/files/{index}`、`POST /api/v1/prune`
 
 请求/响应体、流式事件格式与错误状态码详见 [docs/api.md](docs/api.md)。
 
