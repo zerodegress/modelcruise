@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
@@ -978,4 +979,85 @@ async fn runtime_missing_engine_reports_conflict() {
     app.post("/api/v1/models/stub-model/unload", Body::empty())
         .await
         .assert_error(StatusCode::NOT_FOUND);
+}
+
+async fn wait_for_process_gone(pid: u64) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn idle_timeout_unloads_model_and_next_request_reloads_it() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let registry = setup_runtime_registry_with(&temp, "idle_timeout_secs = 1\n");
+    let home = temp.path().join("home");
+    preseed_runtime_engine(&home);
+    let app = open_app(temp, Some(registry));
+    pull_model(&app, "stub-model").await;
+
+    let body = json!({
+        "model": "stub-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": false,
+    });
+    let response = app.post_json("/v1/chat/completions", body.clone()).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json()["choices"][0]["message"]["content"], "hi");
+
+    let response = app.get("/api/v1/ps").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let ps = response.json();
+    assert_eq!(ps["models"][0]["name"], "stub-model");
+    let pid = ps["models"][0]["pid"].as_u64().expect("loaded pid");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut unloaded = false;
+    while tokio::time::Instant::now() < deadline {
+        let response = app.get("/api/v1/ps").await;
+        assert_eq!(response.status, StatusCode::OK);
+        if response.json() == json!({"models": []}) {
+            unloaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(unloaded, "model was not unloaded after idle timeout");
+    assert!(
+        wait_for_process_gone(pid).await,
+        "stub process {pid} still exists after idle unload"
+    );
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+
+    let response = app.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json()["choices"][0]["message"]["content"], "hi");
+
+    let response = app.get("/api/v1/ps").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let ps = response.json();
+    assert_eq!(ps["models"].as_array().expect("models").len(), 1);
+    assert_eq!(ps["models"][0]["name"], "stub-model");
+    let reloaded_pid = ps["models"][0]["pid"].as_u64().expect("reloaded pid");
+    assert_ne!(reloaded_pid, pid);
+    assert!(Path::new(&format!("/proc/{reloaded_pid}")).exists());
+
+    let response = app
+        .post("/api/v1/models/stub-model/unload", Body::empty())
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!({"unloaded": "stub-model"}));
+    let response = app.get("/api/v1/ps").await;
+    assert_eq!(response.json(), json!({"models": []}));
+    assert!(
+        wait_for_process_gone(reloaded_pid).await,
+        "reloaded process {reloaded_pid} still exists after manual unload"
+    );
 }
