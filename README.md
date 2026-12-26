@@ -11,6 +11,7 @@ M3 vertical slice. Only the following capabilities exist:
 - External driver and engine package management with `mc engine install/list/show`, `mc driver install/list/show`, and `mc package list/remove`.
 - Model pull with lock, list, show, create, and remove.
 - Supervised driver and engine processes with cleanup on unload, failure, or shutdown, managed by `mc run`, `mc load`, `mc unload`, and `mc ps`.
+- Idle model unloading: when an engine sets `[lifecycle] idle_timeout_secs` (seconds, must be positive; disabled by default), an idle model is unloaded automatically; in-flight and streaming inference requests are not interrupted, and the next inference request auto-loads the model again.
 - Config templates declared by engine definitions and driver packages, rendered at runtime and passed to commands through the `{config}` placeholder.
 - Driver details in `mc load`, `mc ps`, and `mc pull` output.
 - Chat completions at `POST /v1/chat/completions` with SSE, embeddings at `POST /v1/embeddings`, and rerank at `POST /v1/rerank`.
@@ -103,6 +104,13 @@ Run and manage loaded models:
 ./target/debug/mc load example-model
 ./target/debug/mc ps
 ./target/debug/mc unload example-model
+```
+
+Configure idle unloading in an engine definition:
+
+```toml
+[lifecycle]
+idle_timeout_secs = 300
 ```
 
 HTTP API:

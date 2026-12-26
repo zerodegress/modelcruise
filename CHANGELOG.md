@@ -31,3 +31,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Model tasks are validated against engine tasks and protocol during pull and load; runtime inference supports `openai-http` (chat, embedding, rerank) and `systemone-http` (decision).
 - Each inference request requires the model to declare the requested task; otherwise HTTP 400 is returned.
 - `max_in_flight` concurrency limits now apply to all inference requests for a model, shared across chat, embedding, rerank, and decision, returning HTTP 429 when reached.
+- Idle models are automatically unloaded after the engine's optional `[lifecycle] idle_timeout_secs` period (disabled by default); in-flight and streaming inference requests are not interrupted, and the next inference request reloads the model automatically.

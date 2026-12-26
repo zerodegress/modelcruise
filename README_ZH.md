@@ -11,6 +11,7 @@ M3 竖切阶段。当前仅具备以下能力：
 - 外部 driver 与引擎包管理：`mc engine install/list/show`、`mc driver install/list/show` 和 `mc package list/remove`。
 - 模型拉取（含锁定）、列表、查看、创建与删除。
 - 受监督的 driver 与引擎进程，卸载、失败或关闭时清理，通过 `mc run`、`mc load`、`mc unload` 和 `mc ps` 管理。
+- 闲置模型卸载：引擎设置 `[lifecycle] idle_timeout_secs`（秒数，须为正；默认禁用）后，闲置模型会自动卸载；不会中断在途或流式推理请求，下一次推理请求会自动重新加载模型。
 - 引擎定义和 driver 包声明的配置模板，在运行时渲染并通过 `{config}` 占位符传给命令。
 - `mc load`、`mc ps` 和 `mc pull` 输出中的 driver 信息。
 - `POST /v1/chat/completions` 的聊天补全（支持 SSE）、`POST /v1/embeddings` 的 embedding 以及 `POST /v1/rerank` 的 rerank。
@@ -103,6 +104,13 @@ cargo build -p mc-cli
 ./target/debug/mc load example-model
 ./target/debug/mc ps
 ./target/debug/mc unload example-model
+```
+
+在引擎定义中配置闲置卸载：
+
+```toml
+[lifecycle]
+idle_timeout_secs = 300
 ```
 
 HTTP API：
