@@ -4,7 +4,7 @@ ModelCruise is a multi-engine model runtime written in Rust with axum and tokio.
 
 ## Status
 
-M2 vertical slice. Only the following capabilities exist:
+M3 vertical slice. Only the following capabilities exist:
 
 - Unified model source URIs: `hf://`, `ms://`, `https://`, and `file:///`.
 - Git registry sources.
@@ -13,10 +13,14 @@ M2 vertical slice. Only the following capabilities exist:
 - Supervised driver and engine processes with cleanup on unload, failure, or shutdown, managed by `mc run`, `mc load`, `mc unload`, and `mc ps`.
 - Config templates declared by engine definitions and driver packages, rendered at runtime and passed to commands through the `{config}` placeholder.
 - Driver details in `mc load`, `mc ps`, and `mc pull` output.
-- Chat completions with SSE and a per-model `max_in_flight` limit that returns HTTP 429 when reached.
+- Chat completions at `POST /v1/chat/completions` with SSE, embeddings at `POST /v1/embeddings`, and rerank at `POST /v1/rerank`.
+- System One decisions at `POST /v1/decisions` (alias `POST /v1/systemone`) with `state` and `questions` (`noul`, `choice`, `score`) returning `answers`.
+- Task gating: a model must declare the requested task or the request returns HTTP 400; model tasks must be supported by the engine tasks and protocol at pull and load.
+- A per-model `max_in_flight` limit applies to all inference requests and is shared across chat, embedding, rerank, and decision, returning HTTP 429 when reached.
+- Structured tasks are available over HTTP only; `mc run` remains chat-only.
 - Management API under `/api/v1`.
 
-Non-loopback binding is refused until authentication exists. Only the `openai-http` protocol is supported by the runtime. Package removal is refused while a stored model lock references the package.
+Non-loopback binding is refused until authentication exists. The runtime supports `openai-http` (chat, embedding, rerank) and `systemone-http` (decision); other protocols and tasks are not yet supported. Package removal is refused while a stored model lock references the package.
 
 ## Usage
 
@@ -110,7 +114,11 @@ HTTP API:
 - `/api/v1/packages`: list and remove installed packages
 - `/api/v1/models`: list, show, create, pull (NDJSON stream), load, unload, and remove models
 - `GET /api/v1/ps`
-- `POST /v1/chat/completions` (SSE when `stream` is `true`; HTTP 429 when `max_in_flight` is reached)
+- `POST /v1/chat/completions` (requires the model's `chat` task; SSE when `stream` is `true`)
+- `POST /v1/embeddings` (requires the model's `embedding` task; forwarded to an `openai-http` upstream `/v1/embeddings`)
+- `POST /v1/rerank` (requires the model's `rerank` task; forwarded to an `openai-http` upstream `/v1/rerank`)
+- `POST /v1/decisions` and `POST /v1/systemone` (alias; requires the model's `decision` task; forwarded to a `systemone-http` upstream `/v1/systemone`)
+- Inference requests for a task the model does not declare return HTTP 400; HTTP 429 is returned when the model's `max_in_flight` limit is reached.
 
 Run tests:
 

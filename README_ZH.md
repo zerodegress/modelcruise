@@ -4,7 +4,7 @@ ModelCruise 是用 Rust、axum 和 tokio 编写的多引擎模型运行时。模
 
 ## 状态
 
-M2 竖切阶段。当前仅具备以下能力：
+M3 竖切阶段。当前仅具备以下能力：
 
 - 统一的模型源 URI：`hf://`、`ms://`、`https://` 和 `file:///`。
 - Git registry 源。
@@ -13,10 +13,14 @@ M2 竖切阶段。当前仅具备以下能力：
 - 受监督的 driver 与引擎进程，卸载、失败或关闭时清理，通过 `mc run`、`mc load`、`mc unload` 和 `mc ps` 管理。
 - 引擎定义和 driver 包声明的配置模板，在运行时渲染并通过 `{config}` 占位符传给命令。
 - `mc load`、`mc ps` 和 `mc pull` 输出中的 driver 信息。
-- 带 SSE 的聊天补全，以及按模型生效的 `max_in_flight` 限制，达到上限时返回 HTTP 429。
+- `POST /v1/chat/completions` 的聊天补全（支持 SSE）、`POST /v1/embeddings` 的 embedding 以及 `POST /v1/rerank` 的 rerank。
+- `POST /v1/decisions`（别名 `POST /v1/systemone`）的 System One 判别，携带 `state` 与 `questions`（`noul`、`choice`、`score`）并返回 `answers`。
+- 任务门控：模型必须声明所请求的任务，否则返回 HTTP 400；拉取和加载时，模型任务必须被引擎任务和协议支持。
+- 按模型生效的 `max_in_flight` 限制适用于所有推理请求，在 chat、embedding、rerank 和 decision 之间共享，达到上限时返回 HTTP 429。
+- 结构化任务仅通过 HTTP 使用；`mc run` 仍仅支持 chat。
 - `/api/v1` 下的管理 API。
 
-在鉴权实现前，拒绝绑定非回环地址。运行时仅支持 `openai-http` 协议。当已保存的模型锁引用某个包时，拒绝删除该包。
+在鉴权实现前，拒绝绑定非回环地址。运行时支持 `openai-http`（`chat`、`embedding`、`rerank`）和 `systemone-http`（`decision`）；其他协议与任务暂不支持。当已保存的模型锁引用某个包时，拒绝删除该包。
 
 ## 用法
 
@@ -110,7 +114,11 @@ HTTP API：
 - `/api/v1/packages`：列出和删除已安装的包
 - `/api/v1/models`：列出、查看、创建、拉取（NDJSON 流）、加载、卸载和删除模型
 - `GET /api/v1/ps`
-- `POST /v1/chat/completions`（`stream` 为 `true` 时使用 SSE；达到 `max_in_flight` 时返回 HTTP 429）
+- `POST /v1/chat/completions`（要求模型声明 `chat` 任务；`stream` 为 `true` 时使用 SSE）
+- `POST /v1/embeddings`（要求模型声明 `embedding` 任务；转发至 `openai-http` 上游的 `/v1/embeddings`）
+- `POST /v1/rerank`（要求模型声明 `rerank` 任务；转发至 `openai-http` 上游的 `/v1/rerank`）
+- `POST /v1/decisions` 与 `POST /v1/systemone`（别名；要求模型声明 `decision` 任务；转发至 `systemone-http` 上游的 `/v1/systemone`）
+- 模型未声明所请求任务时，推理请求返回 HTTP 400；达到模型的 `max_in_flight` 上限时返回 HTTP 429。
 
 运行测试：
 

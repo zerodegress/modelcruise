@@ -26,3 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Driver and engine processes are supervised together and cleaned up on unload, failure, or shutdown.
 - Per-model chat concurrency limits with `lifecycle.max_in_flight`; requests over the limit return HTTP 429.
 - Management API routes for driver packages and installed packages under `/api/v1`.
+- `POST /v1/embeddings` and `POST /v1/rerank` endpoints for models that declare the embedding and rerank tasks.
+- System One decision endpoint `POST /v1/decisions` (alias `POST /v1/systemone`) for models that declare the decision task: `state` and `questions` (`noul`, `choice`, `score`) return `answers`.
+- Model tasks are validated against engine tasks and protocol during pull and load; runtime inference supports `openai-http` (chat, embedding, rerank) and `systemone-http` (decision).
+- Each inference request requires the model to declare the requested task; otherwise HTTP 400 is returned.
+- `max_in_flight` concurrency limits now apply to all inference requests for a model, shared across chat, embedding, rerank, and decision, returning HTTP 429 when reached.
