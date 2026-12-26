@@ -22,6 +22,7 @@ pub enum Protocol {
     OpenaiHttp,
     SystemoneHttp,
     ComfyuiHttp,
+    SdcppHttp,
     Cli,
 }
 
@@ -31,6 +32,7 @@ impl Protocol {
             Self::OpenaiHttp => "openai-http",
             Self::SystemoneHttp => "systemone-http",
             Self::ComfyuiHttp => "comfyui-http",
+            Self::SdcppHttp => "sdcpp-http",
             Self::Cli => "cli",
         }
     }
@@ -40,10 +42,19 @@ impl Protocol {
             (self, task),
             (
                 Self::OpenaiHttp,
-                Task::Chat | Task::Embedding | Task::Rerank | Task::Tts | Task::Asr
+                Task::Chat
+                    | Task::Embedding
+                    | Task::Rerank
+                    | Task::Tts
+                    | Task::Asr
+                    | Task::ImageGeneration
             ) | (Self::SystemoneHttp, Task::Decision)
                 | (
                     Self::ComfyuiHttp,
+                    Task::ImageGeneration | Task::VideoGeneration
+                )
+                | (
+                    Self::SdcppHttp,
                     Task::ImageGeneration | Task::VideoGeneration
                 )
         )

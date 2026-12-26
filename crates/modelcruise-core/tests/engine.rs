@@ -166,6 +166,7 @@ fn engine_accepts_every_protocol_value() {
         ("openai-http", Protocol::OpenaiHttp),
         ("systemone-http", Protocol::SystemoneHttp),
         ("comfyui-http", Protocol::ComfyuiHttp),
+        ("sdcpp-http", Protocol::SdcppHttp),
         ("cli", Protocol::Cli),
     ];
     for (raw, expected) in cases {
@@ -613,6 +614,7 @@ fn protocol_as_str_matches_contract_names() {
         (Protocol::OpenaiHttp, "openai-http"),
         (Protocol::SystemoneHttp, "systemone-http"),
         (Protocol::ComfyuiHttp, "comfyui-http"),
+        (Protocol::SdcppHttp, "sdcpp-http"),
         (Protocol::Cli, "cli"),
     ];
     for (protocol, expected) in cases {
@@ -629,7 +631,7 @@ fn protocol_supports_task_truth_table() {
         (Protocol::OpenaiHttp, Task::Decision, false),
         (Protocol::OpenaiHttp, Task::Tts, true),
         (Protocol::OpenaiHttp, Task::Asr, true),
-        (Protocol::OpenaiHttp, Task::ImageGeneration, false),
+        (Protocol::OpenaiHttp, Task::ImageGeneration, true),
         (Protocol::OpenaiHttp, Task::VideoGeneration, false),
         (Protocol::SystemoneHttp, Task::Chat, false),
         (Protocol::SystemoneHttp, Task::Embedding, false),
@@ -647,6 +649,14 @@ fn protocol_supports_task_truth_table() {
         (Protocol::ComfyuiHttp, Task::Asr, false),
         (Protocol::ComfyuiHttp, Task::ImageGeneration, true),
         (Protocol::ComfyuiHttp, Task::VideoGeneration, true),
+        (Protocol::SdcppHttp, Task::Chat, false),
+        (Protocol::SdcppHttp, Task::Embedding, false),
+        (Protocol::SdcppHttp, Task::Rerank, false),
+        (Protocol::SdcppHttp, Task::Decision, false),
+        (Protocol::SdcppHttp, Task::Tts, false),
+        (Protocol::SdcppHttp, Task::Asr, false),
+        (Protocol::SdcppHttp, Task::ImageGeneration, true),
+        (Protocol::SdcppHttp, Task::VideoGeneration, true),
         (Protocol::Cli, Task::Chat, false),
         (Protocol::Cli, Task::Embedding, false),
         (Protocol::Cli, Task::Rerank, false),
