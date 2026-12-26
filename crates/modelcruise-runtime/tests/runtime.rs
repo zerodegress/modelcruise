@@ -38,6 +38,7 @@ use wiremock::matchers::body_string;
 use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
+use wiremock::matchers::query_param;
 
 const SLEEP_SCRIPT: &str = "echo engine-stub; exec sleep 30";
 
@@ -67,6 +68,7 @@ fn fixture_engine(
             shutdown_grace_secs: Some(shutdown_grace_secs),
             max_in_flight: None,
             idle_timeout_secs: None,
+            job_retention_secs: None,
         },
         resources: ResourcesConfig::default(),
         template: None,
@@ -1847,6 +1849,242 @@ async fn speech_and_transcription_forward_to_audio_endpoints() {
 }
 
 #[tokio::test]
+async fn comfyui_job_submits_polls_downloads_and_cancels() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let workflow = json!({"1": {"class_type": "TestNode", "inputs": {"text": "hello"}}});
+    Mock::given(method("POST"))
+        .and(path("/prompt"))
+        .and(body_json(json!({"prompt": workflow.clone()})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"prompt_id": "prompt-1"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/history/prompt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "prompt-1": {
+                "status": {"status_str": "success", "completed": true},
+                "outputs": {
+                    "9": {
+                        "images": [{"filename": "image.png", "subfolder": "sub", "type": "output"}],
+                        "gifs": [{"filename": "clip.mp4", "subfolder": "sub2", "type": "output"}]
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/view"))
+        .and(query_param("filename", "image.png"))
+        .and(query_param("subfolder", "sub"))
+        .and(query_param("type", "output"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(b"PNG-DATA".to_vec(), "image/png"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/view"))
+        .and(query_param("filename", "clip.mp4"))
+        .and(query_param("subfolder", "sub2"))
+        .and(query_param("type", "output"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(b"MP4-DATA".to_vec(), "video/mp4"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/queue"))
+        .and(body_json(json!({"delete": ["prompt-1"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/interrupt"))
+        .and(body_json(json!({"prompt_id": "prompt-1"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.tasks = vec![Task::ImageGeneration, Task::VideoGeneration];
+    definition.protocol = Protocol::ComfyuiHttp;
+    definition.lifecycle.max_in_flight = Some(1);
+    let info = runtime
+        .load(load_request(
+            "comfy-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let invalid = runtime
+        .start_comfyui_job(
+            "comfy-model",
+            InferenceTask::ImageGeneration,
+            &json!("not-object"),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        invalid
+            .to_string()
+            .contains("request workflow must be a JSON object")
+    );
+    let job = runtime
+        .start_comfyui_job("comfy-model", InferenceTask::ImageGeneration, &workflow)
+        .await
+        .unwrap();
+    assert_eq!(job.prompt_id(), "prompt-1");
+    assert!(job.holds_permit());
+    let busy = runtime
+        .start_comfyui_job("comfy-model", InferenceTask::VideoGeneration, &workflow)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(busy, RuntimeError::Busy { .. }));
+    let poll = job.poll().await.unwrap();
+    let modelcruise_runtime::ComfyuiPoll::Completed { files } = poll else {
+        panic!("expected completed poll result");
+    };
+    assert_eq!(files.len(), 2);
+    let image = files
+        .iter()
+        .find(|file| file.filename == "image.png")
+        .unwrap();
+    let download = job.download(image).await.unwrap();
+    assert_eq!(download.bytes, b"PNG-DATA");
+    assert_eq!(download.content_type.as_deref(), Some("image/png"));
+    let clip = files
+        .iter()
+        .find(|file| file.filename == "clip.mp4")
+        .unwrap();
+    let download = job.download(clip).await.unwrap();
+    assert_eq!(download.bytes, b"MP4-DATA");
+    assert_eq!(download.content_type.as_deref(), Some("video/mp4"));
+    job.cancel().await.unwrap();
+    drop(job);
+    let second = runtime
+        .start_comfyui_job("comfy-model", InferenceTask::VideoGeneration, &workflow)
+        .await
+        .unwrap();
+    assert!(second.holds_permit());
+    drop(second);
+    let requests = server.received_requests().await.unwrap();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect();
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|request| request.url.path() == "/prompt")
+            .count(),
+        2
+    );
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|request| request.url.path() == "/queue")
+            .count(),
+        1
+    );
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|request| request.url.path() == "/interrupt")
+            .count(),
+        1
+    );
+    runtime.unload("comfy-model").await.unwrap();
+    assert!(process_gone(info.pid));
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn comfyui_job_reports_progress_and_upstream_failures() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let workflow = json!({"1": {"class_type": "QueueNode"}});
+    let workflow_fail = json!({"1": {"class_type": "FailNode"}});
+    Mock::given(method("POST"))
+        .and(path("/prompt"))
+        .and(body_json(json!({"prompt": workflow.clone()})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"prompt_id": "prompt-run"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/prompt"))
+        .and(body_json(json!({"prompt": workflow_fail.clone()})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"prompt_id": "prompt-err"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/history/prompt-run"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/queue"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "queue_running": [[1, "prompt-run", {}, {}, []]],
+            "queue_pending": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/history/prompt-err"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "prompt-err": {
+                "status": {
+                    "status_str": "error",
+                    "completed": false,
+                    "messages": [["execution_error", {"exception_message": "boom"}]]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.tasks = vec![Task::ImageGeneration];
+    definition.protocol = Protocol::ComfyuiHttp;
+    let info = runtime
+        .load(load_request(
+            "progress-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let running = runtime
+        .start_comfyui_job("progress-model", InferenceTask::ImageGeneration, &workflow)
+        .await
+        .unwrap();
+    let modelcruise_runtime::ComfyuiPoll::Running { progress } = running.poll().await.unwrap()
+    else {
+        panic!("expected running poll result");
+    };
+    assert_eq!(progress, Some(0.6));
+    let failed = runtime
+        .start_comfyui_job(
+            "progress-model",
+            InferenceTask::ImageGeneration,
+            &workflow_fail,
+        )
+        .await
+        .unwrap();
+    let modelcruise_runtime::ComfyuiPoll::Failed { message } = failed.poll().await.unwrap() else {
+        panic!("expected failed poll result");
+    };
+    assert_eq!(message, "boom");
+    runtime.unload("progress-model").await.unwrap();
+    assert!(process_gone(info.pid));
+}
+
+#[tokio::test]
 async fn infer_rejects_unsupported_task_or_protocol() {
     let server = MockServer::start().await;
     mount_health(&server).await;
@@ -1889,6 +2127,16 @@ async fn infer_rejects_unsupported_task_or_protocol() {
         ("chat-only-model", InferenceTask::Rerank, "rerank"),
         ("chat-only-model", InferenceTask::Tts, "tts"),
         ("chat-only-model", InferenceTask::Asr, "asr"),
+        (
+            "chat-only-model",
+            InferenceTask::ImageGeneration,
+            "image_generation",
+        ),
+        (
+            "chat-only-model",
+            InferenceTask::VideoGeneration,
+            "video_generation",
+        ),
         ("systemone-mixed-model", InferenceTask::Chat, "chat"),
         ("comfyui-model", InferenceTask::Chat, "chat"),
     ];
@@ -1915,6 +2163,23 @@ async fn infer_rejects_unsupported_task_or_protocol() {
             .iter()
             .any(|request| request.method.as_str() == "POST")
     );
+    let error = runtime
+        .start_comfyui_job(
+            "chat-only-model",
+            InferenceTask::ImageGeneration,
+            &json!({"1": {}}),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("image_generation"));
+    match error {
+        RuntimeError::TaskUnsupported { model, task } => {
+            assert_eq!(model, "chat-only-model");
+            assert_eq!(task, "image_generation");
+        }
+        other => panic!("expected TaskUnsupported error, got {other:?}"),
+    }
     runtime.unload("chat-only-model").await.unwrap();
     runtime.unload("systemone-mixed-model").await.unwrap();
     runtime.unload("comfyui-model").await.unwrap();

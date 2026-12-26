@@ -27,6 +27,7 @@ use nix::sys::signal::Signal;
 use nix::sys::signal::killpg;
 use nix::unistd::Pid;
 use reqwest::Client;
+use reqwest::Url;
 use thiserror::Error;
 use tokio::process::Child;
 use tokio::sync::Mutex;
@@ -44,6 +45,9 @@ const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 10;
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const IDLE_REAP_INTERVAL: Duration = Duration::from_millis(500);
+const COMFYUI_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const COMFYUI_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+const COMFYUI_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -94,6 +98,8 @@ pub enum InferenceTask {
     Rerank,
     Tts,
     Asr,
+    ImageGeneration,
+    VideoGeneration,
     Decision,
 }
 
@@ -105,6 +111,8 @@ impl InferenceTask {
             Self::Rerank => Task::Rerank,
             Self::Tts => Task::Tts,
             Self::Asr => Task::Asr,
+            Self::ImageGeneration => Task::ImageGeneration,
+            Self::VideoGeneration => Task::VideoGeneration,
             Self::Decision => Task::Decision,
         }
     }
@@ -116,6 +124,8 @@ impl InferenceTask {
             Self::Rerank => "rerank",
             Self::Tts => "tts",
             Self::Asr => "asr",
+            Self::ImageGeneration => "image_generation",
+            Self::VideoGeneration => "video_generation",
             Self::Decision => "decision",
         }
     }
@@ -197,6 +207,224 @@ pub struct InferenceResponse {
 }
 
 pub type ChatResponse = InferenceResponse;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComfyuiFile {
+    pub filename: String,
+    pub subfolder: String,
+    pub kind: String,
+}
+
+#[derive(Debug)]
+pub enum ComfyuiPoll {
+    Running { progress: Option<f64> },
+    Completed { files: Vec<ComfyuiFile> },
+    Failed { message: String },
+}
+
+#[derive(Debug)]
+pub struct ComfyuiDownload {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+pub struct ComfyuiJob {
+    client: Client,
+    port: u16,
+    model: String,
+    prompt_id: String,
+    guard: InferenceGuard,
+}
+
+impl ComfyuiJob {
+    pub fn prompt_id(&self) -> &str {
+        &self.prompt_id
+    }
+
+    pub fn holds_permit(&self) -> bool {
+        self.guard.holds_permit()
+    }
+
+    pub async fn poll(&self) -> Result<ComfyuiPoll, RuntimeError> {
+        let mut url = comfyui_url(&self.model, self.port, "/history")?;
+        url.path_segments_mut()
+            .map_err(|_| upstream_error(&self.model, "invalid prompt id"))?
+            .push(&self.prompt_id);
+        let (status, bytes) = timeout(COMFYUI_REQUEST_TIMEOUT, async {
+            let response = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(|error| upstream_error(&self.model, error.to_string()))?;
+            let status = response.status();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| upstream_error(&self.model, error.to_string()))?
+                .to_vec();
+            Ok::<_, RuntimeError>((status, bytes))
+        })
+        .await
+        .map_err(|_| upstream_error(&self.model, "request to ComfyUI /history timed out"))??;
+        if !status.is_success() {
+            return Err(upstream_error(
+                &self.model,
+                format!(
+                    "ComfyUI /history failed with {}",
+                    http_detail(status, &bytes)
+                ),
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            upstream_error(
+                &self.model,
+                format!("invalid ComfyUI /history response: {error}"),
+            )
+        })?;
+        let object = value.as_object().ok_or_else(|| {
+            upstream_error(
+                &self.model,
+                "invalid ComfyUI /history response: expected object",
+            )
+        })?;
+        let Some(entry) = object.get(&self.prompt_id) else {
+            return Ok(ComfyuiPoll::Running {
+                progress: self.queue_progress().await,
+            });
+        };
+        if !entry.is_object() {
+            return Err(upstream_error(
+                &self.model,
+                "invalid ComfyUI /history entry: expected object",
+            ));
+        }
+        let status_object = entry.get("status");
+        let status_str = status_object
+            .and_then(|status| status.get("status_str"))
+            .and_then(serde_json::Value::as_str);
+        if status_str == Some("error") {
+            return Ok(ComfyuiPoll::Failed {
+                message: comfyui_error_message(entry),
+            });
+        }
+        if let Some(completed) = status_object
+            .and_then(|status| status.get("completed"))
+            .and_then(serde_json::Value::as_bool)
+            && !completed
+        {
+            return Ok(ComfyuiPoll::Running {
+                progress: self.queue_progress().await,
+            });
+        }
+        Ok(ComfyuiPoll::Completed {
+            files: extract_comfyui_files(entry),
+        })
+    }
+
+    async fn queue_progress(&self) -> Option<f64> {
+        let url = comfyui_url(&self.model, self.port, "/queue").ok()?;
+        let response = timeout(COMFYUI_QUEUE_TIMEOUT, self.client.get(url).send())
+            .await
+            .ok()?
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let value: serde_json::Value = response.json().await.ok()?;
+        for (field, progress) in [("queue_running", 0.6_f64), ("queue_pending", 0.2_f64)] {
+            let Some(items) = value.get(field).and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            if items
+                .iter()
+                .any(|item| queue_entry_matches(item, &self.prompt_id))
+            {
+                return Some(progress);
+            }
+        }
+        Some(0.25)
+    }
+
+    pub async fn download(&self, file: &ComfyuiFile) -> Result<ComfyuiDownload, RuntimeError> {
+        let mut url = comfyui_url(&self.model, self.port, "/view")?;
+        url.query_pairs_mut()
+            .append_pair("filename", &file.filename)
+            .append_pair("subfolder", &file.subfolder)
+            .append_pair("type", &file.kind);
+        let (status, content_type, bytes) = timeout(COMFYUI_DOWNLOAD_TIMEOUT, async {
+            let response = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(|error| upstream_error(&self.model, error.to_string()))?;
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| upstream_error(&self.model, error.to_string()))?
+                .to_vec();
+            Ok::<_, RuntimeError>((status, content_type, bytes))
+        })
+        .await
+        .map_err(|_| upstream_error(&self.model, "request to ComfyUI /view timed out"))??;
+        if !status.is_success() {
+            return Err(upstream_error(
+                &self.model,
+                format!("ComfyUI /view failed with {}", http_detail(status, &bytes)),
+            ));
+        }
+        Ok(ComfyuiDownload {
+            bytes,
+            content_type,
+        })
+    }
+
+    pub async fn cancel(&self) -> Result<(), RuntimeError> {
+        let queue_url = comfyui_url(&self.model, self.port, "/queue")?;
+        let interrupt_url = comfyui_url(&self.model, self.port, "/interrupt")?;
+        let delete = async {
+            timeout(
+                COMFYUI_REQUEST_TIMEOUT,
+                self.client
+                    .post(queue_url)
+                    .json(&serde_json::json!({"delete": [self.prompt_id]}))
+                    .send(),
+            )
+            .await
+            .map_err(|_| "timed out".to_string())?
+            .map_err(|error| error.to_string())
+            .map(|_| ())
+        };
+        let interrupt = async {
+            timeout(
+                COMFYUI_REQUEST_TIMEOUT,
+                self.client
+                    .post(interrupt_url)
+                    .json(&serde_json::json!({"prompt_id": self.prompt_id}))
+                    .send(),
+            )
+            .await
+            .map_err(|_| "timed out".to_string())?
+            .map_err(|error| error.to_string())
+            .map(|_| ())
+        };
+        let (delete_result, interrupt_result) = tokio::join!(delete, interrupt);
+        match (delete_result, interrupt_result) {
+            (Err(left), Err(right)) => Err(upstream_error(
+                &self.model,
+                format!("failed to cancel upstream ComfyUI job: {left}; {right}"),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
 
 impl InferenceResponse {
     pub fn into_parts(self) -> (reqwest::Response, InferenceGuard) {
@@ -662,6 +890,115 @@ impl Runtime {
         .await
     }
 
+    pub async fn start_comfyui_job(
+        &self,
+        model: &str,
+        task: InferenceTask,
+        workflow: &serde_json::Value,
+    ) -> Result<ComfyuiJob, RuntimeError> {
+        let (service_port, permit, activity_guard) = {
+            let mut state = self.state.lock().await;
+            let Some(existing) = state.processes.get_mut(model) else {
+                return Err(RuntimeError::NotLoaded {
+                    model: model.to_string(),
+                });
+            };
+            if !entry_alive(existing) {
+                let dead = state.processes.remove(model);
+                drop(state);
+                if let Some(dead) = dead {
+                    stop_entry(dead).await;
+                }
+                return Err(RuntimeError::NotLoaded {
+                    model: model.to_string(),
+                });
+            }
+            let Some(entry) = state.processes.get_mut(model) else {
+                return Err(RuntimeError::NotLoaded {
+                    model: model.to_string(),
+                });
+            };
+            if entry_endpoint(entry, task).is_none() {
+                return Err(RuntimeError::TaskUnsupported {
+                    model: model.to_string(),
+                    task: task.as_str().to_string(),
+                });
+            }
+            let service_port = entry_service_port(entry);
+            let permit = match &entry.semaphore {
+                Some(semaphore) => match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        return Err(RuntimeError::Busy {
+                            model: model.to_string(),
+                        });
+                    }
+                },
+                None => None,
+            };
+            let activity_guard = entry.activity.clone().enter();
+            (service_port, permit, activity_guard)
+        };
+        if !workflow.is_object() {
+            return Err(upstream_error(
+                model,
+                "request workflow must be a JSON object",
+            ));
+        }
+        let url = comfyui_url(model, service_port, "/prompt")?;
+        let (status, bytes) = timeout(COMFYUI_REQUEST_TIMEOUT, async {
+            let response = self
+                .client
+                .post(url)
+                .json(&serde_json::json!({ "prompt": workflow }))
+                .send()
+                .await
+                .map_err(|error| upstream_error(model, error.to_string()))?;
+            let status = response.status();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| upstream_error(model, error.to_string()))?
+                .to_vec();
+            Ok::<_, RuntimeError>((status, bytes))
+        })
+        .await
+        .map_err(|_| upstream_error(model, "request to ComfyUI /prompt timed out"))??;
+        if !status.is_success() {
+            return Err(upstream_error(
+                model,
+                format!(
+                    "ComfyUI /prompt failed with {}",
+                    http_detail(status, &bytes)
+                ),
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            upstream_error(model, format!("invalid ComfyUI /prompt response: {error}"))
+        })?;
+        let prompt_id = value
+            .get("prompt_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                upstream_error(
+                    model,
+                    "ComfyUI /prompt response did not include a prompt_id",
+                )
+            })?
+            .to_string();
+        Ok(ComfyuiJob {
+            client: self.client.clone(),
+            port: service_port,
+            model: model.to_string(),
+            prompt_id,
+            guard: InferenceGuard {
+                permit,
+                _activity: activity_guard,
+            },
+        })
+    }
+
     async fn infer_payload(
         &self,
         model: &str,
@@ -1116,8 +1453,114 @@ fn resolve_endpoint(protocol: Protocol, task: Task) -> Option<&'static str> {
         (Protocol::OpenaiHttp, Task::Tts) => Some("/v1/audio/speech"),
         (Protocol::OpenaiHttp, Task::Asr) => Some("/v1/audio/transcriptions"),
         (Protocol::SystemoneHttp, Task::Decision) => Some("/v1/systemone"),
+        (Protocol::ComfyuiHttp, Task::ImageGeneration | Task::VideoGeneration) => Some("/prompt"),
         _ => None,
     }
+}
+
+fn upstream_error(model: &str, message: impl Into<String>) -> RuntimeError {
+    RuntimeError::Upstream {
+        model: model.to_string(),
+        message: message.into(),
+    }
+}
+
+fn comfyui_url(model: &str, port: u16, path: &str) -> Result<Url, RuntimeError> {
+    Url::parse(&format!("http://{HOST}:{port}{path}"))
+        .map_err(|error| upstream_error(model, format!("invalid ComfyUI URL for {path}: {error}")))
+}
+
+fn http_detail(status: reqwest::StatusCode, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status}: {trimmed}")
+    }
+}
+
+fn queue_entry_matches(item: &serde_json::Value, prompt_id: &str) -> bool {
+    match item {
+        serde_json::Value::Array(parts) => {
+            parts.get(1).and_then(serde_json::Value::as_str) == Some(prompt_id)
+        }
+        serde_json::Value::Object(map) => {
+            map.get("prompt_id").and_then(serde_json::Value::as_str) == Some(prompt_id)
+        }
+        _ => false,
+    }
+}
+
+fn extract_comfyui_files(entry: &serde_json::Value) -> Vec<ComfyuiFile> {
+    let mut files = Vec::new();
+    let Some(outputs) = entry.get("outputs").and_then(serde_json::Value::as_object) else {
+        return files;
+    };
+    for output in outputs.values() {
+        let Some(fields) = output.as_object() else {
+            continue;
+        };
+        for value in fields.values() {
+            let Some(items) = value.as_array() else {
+                continue;
+            };
+            for item in items {
+                let Some(filename) = item
+                    .get("filename")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|filename| !filename.is_empty())
+                else {
+                    continue;
+                };
+                files.push(ComfyuiFile {
+                    filename: filename.to_string(),
+                    subfolder: item
+                        .get("subfolder")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    kind: item
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("output")
+                        .to_string(),
+                });
+            }
+        }
+    }
+    files
+}
+
+fn comfyui_error_message(entry: &serde_json::Value) -> String {
+    if let Some(messages) = entry
+        .pointer("/status/messages")
+        .and_then(serde_json::Value::as_array)
+    {
+        for message in messages.iter().rev() {
+            let Some(parts) = message.as_array() else {
+                continue;
+            };
+            let Some(data) = parts.get(1) else {
+                continue;
+            };
+            if let Some(text) = data
+                .get("exception_message")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                return text.to_string();
+            }
+        }
+    }
+    if let Some(error) = entry
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .filter(|error| !error.is_empty())
+    {
+        return error.to_string();
+    }
+    "upstream ComfyUI job failed".to_string()
 }
 
 fn entry_endpoint(entry: &LoadedEntry, task: InferenceTask) -> Option<&'static str> {
@@ -1213,6 +1656,14 @@ mod tests {
             Some("/v1/audio/transcriptions")
         );
         assert_eq!(
+            resolve_endpoint(Protocol::ComfyuiHttp, Task::ImageGeneration),
+            Some("/prompt")
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::ComfyuiHttp, Task::VideoGeneration),
+            Some("/prompt")
+        );
+        assert_eq!(
             resolve_endpoint(Protocol::SystemoneHttp, Task::Decision),
             Some("/v1/systemone")
         );
@@ -1230,6 +1681,24 @@ mod tests {
         assert_eq!(resolve_endpoint(Protocol::SystemoneHttp, Task::Asr), None);
         assert_eq!(resolve_endpoint(Protocol::ComfyuiHttp, Task::Tts), None);
         assert_eq!(resolve_endpoint(Protocol::ComfyuiHttp, Task::Asr), None);
+        assert_eq!(
+            resolve_endpoint(Protocol::OpenaiHttp, Task::ImageGeneration),
+            None
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::OpenaiHttp, Task::VideoGeneration),
+            None
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::SystemoneHttp, Task::ImageGeneration),
+            None
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::SystemoneHttp, Task::VideoGeneration),
+            None
+        );
+        assert_eq!(resolve_endpoint(Protocol::Cli, Task::ImageGeneration), None);
+        assert_eq!(resolve_endpoint(Protocol::Cli, Task::VideoGeneration), None);
         assert_eq!(resolve_endpoint(Protocol::Cli, Task::Tts), None);
         assert_eq!(resolve_endpoint(Protocol::Cli, Task::Asr), None);
         assert_eq!(resolve_endpoint(Protocol::ComfyuiHttp, Task::Chat), None);
@@ -1244,6 +1713,16 @@ mod tests {
             (InferenceTask::Rerank, Task::Rerank, "rerank"),
             (InferenceTask::Tts, Task::Tts, "tts"),
             (InferenceTask::Asr, Task::Asr, "asr"),
+            (
+                InferenceTask::ImageGeneration,
+                Task::ImageGeneration,
+                "image_generation",
+            ),
+            (
+                InferenceTask::VideoGeneration,
+                Task::VideoGeneration,
+                "video_generation",
+            ),
             (InferenceTask::Decision, Task::Decision, "decision"),
         ];
         for (task, core, name) in cases {
