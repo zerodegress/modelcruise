@@ -84,6 +84,16 @@ impl ApiClient {
         read_json(response, url).await
     }
 
+    pub(crate) async fn get_stream(&self, url: &Url) -> Result<reqwest::Response, String> {
+        let response = self
+            .http
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|err| request_error(url, &err))?;
+        ensure_success(response).await
+    }
+
     pub(crate) async fn post_stream(
         &self,
         url: &Url,

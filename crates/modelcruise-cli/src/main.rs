@@ -37,6 +37,8 @@ enum Command {
     Load(LoadArgs),
     Unload(UnloadArgs),
     Ps(PsArgs),
+    Jobs(JobsArgs),
+    Prune(PruneArgs),
     Run(RunArgs),
 }
 
@@ -262,6 +264,55 @@ struct PsArgs {
 }
 
 #[derive(Args)]
+struct JobsArgs {
+    #[command(subcommand)]
+    command: JobsCommand,
+}
+
+#[derive(Subcommand)]
+enum JobsCommand {
+    List(JobsListArgs),
+    Show(JobsShowArgs),
+    Follow(JobsFollowArgs),
+    Cancel(JobsCancelArgs),
+}
+
+#[derive(Args)]
+struct JobsListArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct JobsShowArgs {
+    id: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct JobsFollowArgs {
+    id: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct JobsCancelArgs {
+    id: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PruneArgs {
+    #[arg(long, value_name = "SECS")]
+    older_than: Option<u64>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct RunArgs {
     name: String,
     #[arg(long, value_name = "TEXT")]
@@ -285,6 +336,8 @@ async fn main() -> ExitCode {
         Command::Load(args) => commands::load_model(&args.name, args.json).await,
         Command::Unload(args) => commands::unload_model(&args.name, args.json).await,
         Command::Ps(args) => commands::ps(args.json).await,
+        Command::Jobs(args) => jobs_command(args).await,
+        Command::Prune(args) => commands::prune(args.older_than, args.json).await,
         Command::Run(args) => chat::run(&args.name, args.prompt.as_deref()).await,
     }
 }
@@ -340,5 +393,14 @@ async fn package_command(args: PackageArgs) -> ExitCode {
         PackageCommand::Remove(args) => {
             commands::package_remove(&args.kind, &args.name, &args.version, args.json).await
         }
+    }
+}
+
+async fn jobs_command(args: JobsArgs) -> ExitCode {
+    match args.command {
+        JobsCommand::List(args) => commands::jobs_list(args.json).await,
+        JobsCommand::Show(args) => commands::jobs_show(&args.id, args.json).await,
+        JobsCommand::Follow(args) => commands::jobs_follow(&args.id, args.json).await,
+        JobsCommand::Cancel(args) => commands::jobs_cancel(&args.id, args.json).await,
     }
 }

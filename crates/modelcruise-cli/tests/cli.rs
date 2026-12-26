@@ -2289,3 +2289,201 @@ async fn pull_dry_run_and_complete_driver_branches() {
         "pulled driver-demo (llama.cpp b5140, variant cuda, package llama.cpp-cuda 2026.12.0, driver polystrata-go 0.5.0)\n"
     );
 }
+
+fn sample_job(id: &str, model: &str, task: &str, status: &str, progress: f64) -> Value {
+    serde_json::json!({
+        "id": id,
+        "model": model,
+        "task": task,
+        "status": status,
+        "progress": progress,
+        "created_at": 100,
+        "retention_secs": 86400,
+        "files": [],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_list_show_and_cancel_commands() {
+    let mock_server = MockServer::start().await;
+    let mut completed = sample_job("job-1", "image-model", "image_generation", "completed", 1.0);
+    completed["started_at"] = serde_json::json!(101);
+    completed["finished_at"] = serde_json::json!(102);
+    completed["files"] = serde_json::json!([{
+        "index": 0,
+        "filename": "image.png",
+        "content_type": "image/png",
+        "size": 21,
+        "sha256": MOCK_SHA256,
+        "url": "/v1/jobs/job-1/files/0",
+    }]);
+    let mut failed = sample_job("job-2", "video-model", "video_generation", "failed", 0.25);
+    failed["created_at"] = serde_json::json!(200);
+    failed["started_at"] = serde_json::json!(201);
+    failed["error"] = serde_json::json!("upstream failed");
+    let list_body = serde_json::json!({"jobs": [completed.clone(), failed.clone()]});
+
+    Mock::given(method("GET"))
+        .and(path("/v1/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(list_body.clone()))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/jobs/job-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(completed.clone()))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/jobs/job-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(failed.clone()))
+        .mount(&mock_server)
+        .await;
+    let mut cancelled = failed.clone();
+    cancelled["status"] = serde_json::json!("cancelled");
+    Mock::given(method("POST"))
+        .and(path("/v1/jobs/job-2/cancel"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cancelled.clone()))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/jobs/job-1/cancel"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(completed.clone()))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/jobs/missing"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": "job `missing` not found",
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["jobs", "list"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        "job job-1 completed progress=100% model=image-model task=image_generation\njob job-2 failed progress=25% model=video-model task=video_generation\n"
+    );
+
+    let output = run_mock(&mock_server, &["jobs", "list", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse jobs json");
+    assert_eq!(value, list_body);
+
+    let output = run_mock(&mock_server, &["jobs", "show", "job-1"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        format!(
+            "id: job-1\nmodel: image-model\ntask: image_generation\nstatus: completed\nprogress: 100%\ncreated_at: 100\nstarted_at: 101\nfinished_at: 102\nerror: -\nfiles: 1\nfile 0: image.png (image/png, 21 bytes, sha256:{MOCK_SHA256}) /v1/jobs/job-1/files/0\n"
+        )
+    );
+
+    let output = run_mock(&mock_server, &["jobs", "show", "job-1", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse job json");
+    assert_eq!(value, completed);
+
+    let output = run_mock(&mock_server, &["jobs", "show", "job-2"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout_text(&output),
+        "id: job-2\nmodel: video-model\ntask: video_generation\nstatus: failed\nprogress: 25%\ncreated_at: 200\nstarted_at: 201\nfinished_at: -\nerror: upstream failed\nfiles: 0\n"
+    );
+
+    let output = run_mock(&mock_server, &["jobs", "cancel", "job-2"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(stdout_text(&output), "cancelled job job-2\n");
+
+    let output = run_mock(&mock_server, &["jobs", "cancel", "job-2", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse cancel json");
+    assert_eq!(value, cancelled);
+
+    let output = run_mock(&mock_server, &["jobs", "cancel", "job-1"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "job job-1 is completed\n");
+
+    let output = run_mock(&mock_server, &["jobs", "show", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stderr_text(&output), "error: job `missing` not found\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_list_empty_and_follow_stream() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"jobs": []})))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["jobs", "list"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "no jobs\n");
+
+    let first = sample_job("job-1", "image-model", "image_generation", "running", 0.25);
+    let second = sample_job("job-1", "image-model", "image_generation", "running", 0.6);
+    let last = sample_job("job-1", "image-model", "image_generation", "completed", 1.0);
+    let body = format!("data: {}\n\ndata: {}\n\ndata: {}\n\n", first, second, last);
+    Mock::given(method("GET"))
+        .and(path("/v1/jobs/job-1/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["jobs", "follow", "job-1"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        "job job-1: running progress=25%\njob job-1: running progress=60%\njob job-1: completed progress=100%\n"
+    );
+
+    let output = run_mock(&mock_server, &["jobs", "follow", "job-1", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let lines: Vec<&str> = stdout_text(&output).lines().collect();
+    assert_eq!(lines.len(), 3);
+    let events: Vec<Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("parse event json"))
+        .collect();
+    assert_eq!(events, vec![first, second, last]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_command_formats_removed_and_json() {
+    let mock_server = MockServer::start().await;
+    let removed = serde_json::json!({"removed": ["job-old", "job-older"]});
+    Mock::given(method("POST"))
+        .and(path("/api/v1/prune"))
+        .and(body_json(serde_json::json!({})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(removed.clone()))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/prune"))
+        .and(body_json(serde_json::json!({"older_than_secs": 60})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"removed": []})))
+        .mount(&mock_server)
+        .await;
+
+    let output = run_mock(&mock_server, &["prune"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        stdout_text(&output),
+        "removed job job-old\nremoved job job-older\n"
+    );
+
+    let output = run_mock(&mock_server, &["prune", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_str(stdout_text(&output)).expect("parse prune json");
+    assert_eq!(value, removed);
+
+    let output = run_mock(&mock_server, &["prune", "--older-than", "60"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_text(&output), "nothing to prune\n");
+}

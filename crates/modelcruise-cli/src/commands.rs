@@ -825,6 +825,226 @@ async fn ps_inner(json_output: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) async fn jobs_list(json_output: bool) -> ExitCode {
+    finish(jobs_list_inner(json_output).await)
+}
+
+async fn jobs_list_inner(json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["v1", "jobs"])?;
+    let response = client.get_json(&url).await?;
+    if json_output {
+        return print_json(&response);
+    }
+    let jobs = response
+        .get("jobs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `jobs`".to_string())?;
+    if jobs.is_empty() {
+        println!("no jobs");
+        return Ok(());
+    }
+    for job in jobs {
+        print_job_summary(job)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn jobs_show(id: &str, json_output: bool) -> ExitCode {
+    finish(jobs_show_inner(id, json_output).await)
+}
+
+async fn jobs_show_inner(id: &str, json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["v1", "jobs", id])?;
+    let response = client.get_json(&url).await?;
+    if json_output {
+        return print_json(&response);
+    }
+    print_job_detail(&response)
+}
+
+pub(crate) async fn jobs_follow(id: &str, json_output: bool) -> ExitCode {
+    finish(jobs_follow_inner(id, json_output).await)
+}
+
+async fn jobs_follow_inner(id: &str, json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["v1", "jobs", id, "events"])?;
+    let response = client.get_stream(&url).await?;
+    stream_job_events(response, &url, json_output).await
+}
+
+pub(crate) async fn jobs_cancel(id: &str, json_output: bool) -> ExitCode {
+    finish(jobs_cancel_inner(id, json_output).await)
+}
+
+async fn jobs_cancel_inner(id: &str, json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["v1", "jobs", id, "cancel"])?;
+    let response = client.post_empty(&url).await?;
+    if json_output {
+        return print_json(&response);
+    }
+    let job_id = required_str(&response, "id")?;
+    let status = required_str(&response, "status")?;
+    if status == "cancelled" {
+        println!("cancelled job {job_id}");
+    } else {
+        println!("job {job_id} is {status}");
+    }
+    Ok(())
+}
+
+pub(crate) async fn prune(older_than: Option<u64>, json_output: bool) -> ExitCode {
+    finish(prune_inner(older_than, json_output).await)
+}
+
+async fn prune_inner(older_than: Option<u64>, json_output: bool) -> Result<(), String> {
+    let client = ApiClient::new()?;
+    let url = client.url(&["api", "v1", "prune"])?;
+    let body = match older_than {
+        Some(seconds) => serde_json::json!({"older_than_secs": seconds}),
+        None => serde_json::json!({}),
+    };
+    let response = client.post_json(&url, &body).await?;
+    if json_output {
+        return print_json(&response);
+    }
+    let removed = response
+        .get("removed")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `removed`".to_string())?;
+    if removed.is_empty() {
+        println!("nothing to prune");
+        return Ok(());
+    }
+    for item in removed {
+        let id = item
+            .as_str()
+            .ok_or_else(|| "invalid server response: `removed` must contain strings".to_string())?;
+        println!("removed job {id}");
+    }
+    Ok(())
+}
+
+fn print_job_summary(job: &Value) -> Result<(), String> {
+    let id = required_str(job, "id")?;
+    let status = required_str(job, "status")?;
+    let model = required_str(job, "model")?;
+    let task = required_str(job, "task")?;
+    let percent = required_progress_percent(job)?;
+    println!("job {id} {status} progress={percent}% model={model} task={task}");
+    Ok(())
+}
+
+fn print_job_detail(job: &Value) -> Result<(), String> {
+    let id = required_str(job, "id")?;
+    let model = required_str(job, "model")?;
+    let task = required_str(job, "task")?;
+    let status = required_str(job, "status")?;
+    let percent = required_progress_percent(job)?;
+    let created_at = required_u64(job, "created_at")?;
+    println!("id: {id}");
+    println!("model: {model}");
+    println!("task: {task}");
+    println!("status: {status}");
+    println!("progress: {percent}%");
+    println!("created_at: {created_at}");
+    println!("started_at: {}", dash_number(job.get("started_at")));
+    println!("finished_at: {}", dash_number(job.get("finished_at")));
+    println!("error: {}", dash(nullable_str(job, "error")));
+    let files = job
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid server response: missing `files`".to_string())?;
+    println!("files: {}", files.len());
+    for file in files {
+        let index = required_u64(file, "index")?;
+        let filename = required_str(file, "filename")?;
+        let content_type = required_str(file, "content_type")?;
+        let size = required_u64(file, "size")?;
+        let sha256 = required_str(file, "sha256")?;
+        let url = required_str(file, "url")?;
+        println!("file {index}: {filename} ({content_type}, {size} bytes, sha256:{sha256}) {url}");
+    }
+    Ok(())
+}
+
+fn required_progress_percent(job: &Value) -> Result<u64, String> {
+    let progress = job
+        .get("progress")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "invalid server response: missing number field `progress`".to_string())?;
+    Ok((progress.clamp(0.0, 1.0) * 100.0).round() as u64)
+}
+
+fn dash_number(value: Option<&Value>) -> String {
+    match value.and_then(Value::as_u64) {
+        Some(number) => number.to_string(),
+        None => "-".to_string(),
+    }
+}
+
+async fn stream_job_events(
+    response: reqwest::Response,
+    url: &Url,
+    json_output: bool,
+) -> Result<(), String> {
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| format!("request to {url} failed: {err}"))?;
+        buffer.extend_from_slice(&chunk);
+        while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = buffer.drain(..=position).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if line.is_empty() {
+                continue;
+            }
+            handle_job_event_line(&line, json_output)?;
+        }
+    }
+    if !buffer.is_empty() {
+        if buffer.last() == Some(&b'\r') {
+            buffer.pop();
+        }
+        if !buffer.is_empty() {
+            handle_job_event_line(&buffer, json_output)?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_job_event_line(bytes: &[u8], json_output: bool) -> Result<(), String> {
+    let line = std::str::from_utf8(bytes).map_err(|err| format!("invalid SSE stream: {err}"))?;
+    let Some(rest) = line.strip_prefix("data:") else {
+        return Ok(());
+    };
+    let payload = rest.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return Ok(());
+    }
+    let job: Value =
+        serde_json::from_str(payload).map_err(|err| format!("invalid SSE data: {err}"))?;
+    if json_output {
+        println!("{payload}");
+        return Ok(());
+    }
+    let id = required_str(&job, "id")?;
+    let status = required_str(&job, "status")?;
+    let percent = required_progress_percent(&job)?;
+    if let Some(error) = nullable_str(&job, "error") {
+        println!("job {id}: {status} progress={percent}% error: {error}");
+    } else {
+        println!("job {id}: {status} progress={percent}%");
+    }
+    Ok(())
+}
+
 async fn stream_events(
     response: reqwest::Response,
     url: &Url,
