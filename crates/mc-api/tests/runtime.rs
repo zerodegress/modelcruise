@@ -88,6 +88,27 @@ fn handle(mut stream: TcpStream, alias: &str) -> std::io::Result<()> {
         }
         return Ok(());
     }
+    if method == "POST" && path == "/v1/embeddings" {
+        let payload = format!(
+            "{{\"object\":\"list\",\"data\":[{{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.25,0.5,0.75]}}],\"model\":\"{}\",\"usage\":{{\"prompt_tokens\":2,\"total_tokens\":2}}}}",
+            escape_json(alias)
+        );
+        write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
+        return Ok(());
+    }
+    if method == "POST" && path == "/v1/rerank" {
+        let payload = format!(
+            "{{\"model\":\"{}\",\"results\":[{{\"index\":0,\"relevance_score\":0.9}},{{\"index\":1,\"relevance_score\":0.1}}],\"usage\":{{\"total_tokens\":3}}}}",
+            escape_json(alias)
+        );
+        write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
+        return Ok(());
+    }
+    if method == "POST" && path == "/v1/systemone" {
+        let payload = "{\"noul\":{\"probability\":0.8},\"choice\":{\"answer\":\"yes\",\"probabilities\":{\"yes\":0.8,\"no\":0.2},\"confidence\":0.8},\"score\":{\"value\":0.5,\"probabilities\":[0.1,0.4,0.5],\"legend\":[\"low\",\"mid\",\"high\"],\"confidence\":0.5},\"usage\":{\"prompt_tokens\":4,\"total_tokens\":4}}";
+        write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
+        return Ok(());
+    }
     write_response(&mut stream, 404, "application/json", b"{\"error\":\"not found\"}")?;
     Ok(())
 }
@@ -212,6 +233,7 @@ fn write_sse(stream: &mut TcpStream) -> std::io::Result<()> {
 "#;
 
 const RUNTIME_PACKAGE_TOML: &str = "schema = 1\nkind = \"engine\"\nname = \"llama-cpp-cpu\"\nversion = \"0.1.0\"\nvariant = \"cpu\"\nentrypoint = \"bin/llama-server\"\nprovides = [{ engine = \"llama.cpp\", version = \"b7000\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/unused.tar.gz\"\n";
+const SYSTEMONE_PACKAGE_TOML: &str = "schema = 1\nkind = \"engine\"\nname = \"systemone-pkg\"\nversion = \"0.2.0\"\nvariant = \"cpu\"\nentrypoint = \"bin/llama-server\"\nprovides = [{ engine = \"systemone\", version = \"b9000\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/unused.tar.gz\"\n";
 
 fn write_file(path: &Path, content: &[u8]) {
     if let Some(parent) = path.parent() {
@@ -264,27 +286,51 @@ fn setup_runtime_registry_with(temp: &TempDir, extra_lifecycle: &str) -> PathBuf
         b"schema = 1\nname = \"fixtures\"\ndescription = \"Runtime test registry\"\n",
     );
     let engine_toml = format!(
-        "schema = 1\nname = \"llama.cpp\"\ndescription = \"Stub llama.cpp engine\"\ntasks = [\"chat\"]\nprotocol = \"openai-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n{extra_lifecycle}",
+        "schema = 1\nname = \"llama.cpp\"\ndescription = \"Stub llama.cpp engine\"\ntasks = [\"chat\", \"embedding\", \"rerank\"]\nprotocol = \"openai-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n{extra_lifecycle}",
         stub.to_string_lossy()
     );
     write_file(
         &registry.join("engines/llama.cpp/engine.toml"),
         engine_toml.as_bytes(),
     );
+    let systemone_toml = format!(
+        "schema = 1\nname = \"systemone\"\ndescription = \"Stub System One engine\"\ntasks = [\"decision\"]\nprotocol = \"systemone-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n",
+        stub.to_string_lossy()
+    );
+    write_file(
+        &registry.join("engines/systemone/engine.toml"),
+        systemone_toml.as_bytes(),
+    );
     write_file(
         &registry.join("packages/engine/llama-cpp-cpu/0.1.0.toml"),
         RUNTIME_PACKAGE_TOML.as_bytes(),
     );
+    write_file(
+        &registry.join("packages/engine/systemone-pkg/0.2.0.toml"),
+        SYSTEMONE_PACKAGE_TOML.as_bytes(),
+    );
     let weights = base.join("stub-model.gguf");
     write_file(&weights, b"stub-model-weights");
     let weights_uri = format!("file://{}", weights.to_string_lossy());
-    let model_toml = format!(
-        "schema = 1\nname = \"stub-model\"\ndescription = \"Stub model\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"llama.cpp\"\nversion = \">=b7000\"\n\n[source]\nuri = \"{weights_uri}\"\n"
+    let write_model_entry = |name: &str, tasks: &str, engine: &str, version: &str| {
+        let model_toml = format!(
+            "schema = 1\nname = \"{name}\"\ndescription = \"Stub model\"\ntasks = [{tasks}]\n\n[engine]\nname = \"{engine}\"\nversion = \"{version}\"\n\n[source]\nuri = \"{weights_uri}\"\n"
+        );
+        write_file(
+            &registry.join("models").join(name).join("model.toml"),
+            model_toml.as_bytes(),
+        );
+    };
+    write_model_entry("stub-model", "\"chat\"", "llama.cpp", ">=b7000");
+    write_model_entry("embedding-model", "\"embedding\"", "llama.cpp", ">=b7000");
+    write_model_entry("rerank-model", "\"rerank\"", "llama.cpp", ">=b7000");
+    write_model_entry(
+        "multi-model",
+        "\"chat\", \"embedding\"",
+        "llama.cpp",
+        ">=b7000",
     );
-    write_file(
-        &registry.join("models/stub-model/model.toml"),
-        model_toml.as_bytes(),
-    );
+    write_model_entry("decision-model", "\"decision\"", "systemone", ">=b9000");
     registry
 }
 
@@ -293,14 +339,23 @@ fn setup_runtime_registry(temp: &TempDir) -> PathBuf {
 }
 
 fn preseed_runtime_engine(home: &Path) {
-    let root = home.join("packages/engine/llama-cpp-cpu/0.1.0");
+    preseed_engine_record(home, "llama-cpp-cpu", "0.1.0", &[("llama.cpp", "b7000")]);
+    preseed_engine_record(home, "systemone-pkg", "0.2.0", &[("systemone", "b9000")]);
+}
+
+fn preseed_engine_record(home: &Path, name: &str, version: &str, provides: &[(&str, &str)]) {
+    let root = home.join("packages/engine").join(name).join(version);
     write_file(&root.join("files/bin/llama-server"), b"placeholder engine");
+    let provides: Vec<Value> = provides
+        .iter()
+        .map(|(engine, version)| json!({"engine": engine, "version": version}))
+        .collect();
     let record = json!({
         "schema": 1,
-        "name": "llama-cpp-cpu",
-        "version": "0.1.0",
+        "name": name,
+        "version": version,
         "variant": "cpu",
-        "provides": [{"engine": "llama.cpp", "version": "b7000"}],
+        "provides": provides,
         "entrypoint": "bin/llama-server",
         "digest": format!("sha256:{}", "0".repeat(64)),
     });
@@ -601,6 +656,241 @@ async fn chat_rejects_concurrent_request_when_max_in_flight_reached() {
     assert_eq!(response.status, StatusCode::OK);
 }
 
+async fn pull_model(app: &TestApp, name: &str) {
+    let response = app
+        .post_json("/api/v1/models/pull", json!({"name": name}))
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn embeddings_and_rerank_endpoints_forward_to_upstream() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let app = open_runtime_app(temp);
+    pull_model(&app, "embedding-model").await;
+    pull_model(&app, "rerank-model").await;
+
+    let response = app
+        .post_json(
+            "/v1/embeddings",
+            json!({"model": "embedding-model", "input": "hello"}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some("application/json"));
+    assert_eq!(
+        response.json(),
+        json!({
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5, 0.75]}],
+            "model": "embedding-model",
+            "usage": {"prompt_tokens": 2, "total_tokens": 2},
+        })
+    );
+
+    let response = app
+        .post_json(
+            "/v1/rerank",
+            json!({"model": "rerank-model", "query": "q", "documents": ["a", "b"]}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some("application/json"));
+    assert_eq!(
+        response.json(),
+        json!({
+            "model": "rerank-model",
+            "results": [
+                {"index": 0, "relevance_score": 0.9},
+                {"index": 1, "relevance_score": 0.1},
+            ],
+            "usage": {"total_tokens": 3},
+        })
+    );
+    let response = app.get("/api/v1/ps").await;
+    let ps = response.json();
+    let entries = ps["models"].as_array().expect("ps models");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["name"], "embedding-model");
+    assert_eq!(entries[1]["name"], "rerank-model");
+
+    for name in ["embedding-model", "rerank-model"] {
+        let uri = format!("/api/v1/models/{name}/unload");
+        let response = app.post(&uri, Body::empty()).await;
+        assert_eq!(response.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn decisions_and_systemone_alias_use_systemone_contract() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let app = open_runtime_app(temp);
+    pull_model(&app, "decision-model").await;
+    let body = json!({
+        "model": "decision-model",
+        "state": {"prompt": "is it safe?"},
+        "questions": [
+            {"kind": "noul"},
+            {"kind": "choice", "options": ["yes", "no"]},
+            {"kind": "score", "legend": ["low", "mid", "high"]},
+        ],
+    });
+    let expected = json!({
+        "noul": {"probability": 0.8},
+        "choice": {
+            "answer": "yes",
+            "probabilities": {"yes": 0.8, "no": 0.2},
+            "confidence": 0.8,
+        },
+        "score": {
+            "value": 0.5,
+            "probabilities": [0.1, 0.4, 0.5],
+            "legend": ["low", "mid", "high"],
+            "confidence": 0.5,
+        },
+        "usage": {"prompt_tokens": 4, "total_tokens": 4},
+    });
+    let response = app.post_json("/v1/decisions", body.clone()).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some("application/json"));
+    let decoded = response.json();
+    assert_eq!(decoded["noul"]["probability"].as_f64(), Some(0.8));
+    assert_eq!(decoded["choice"]["answer"], "yes");
+    assert_eq!(decoded["choice"]["confidence"].as_f64(), Some(0.8));
+    assert_eq!(
+        decoded["choice"]["probabilities"],
+        json!({"yes": 0.8, "no": 0.2})
+    );
+    assert_eq!(decoded["score"]["probabilities"], json!([0.1, 0.4, 0.5]));
+    assert_eq!(decoded["score"]["legend"], json!(["low", "mid", "high"]));
+    assert_eq!(decoded["score"]["confidence"].as_f64(), Some(0.5));
+    assert_eq!(decoded, expected);
+
+    let response = app.post_json("/v1/systemone", body).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some("application/json"));
+    assert_eq!(response.json(), expected);
+    let response = app
+        .post("/api/v1/models/decision-model/unload", Body::empty())
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn structured_endpoints_validate_envelope_and_tasks() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let app = open_runtime_app(temp);
+    pull_model(&app, "stub-model").await;
+    pull_model(&app, "embedding-model").await;
+    let routes = [
+        "/v1/embeddings",
+        "/v1/rerank",
+        "/v1/decisions",
+        "/v1/systemone",
+    ];
+    for route in routes {
+        let response = app
+            .send(
+                Method::POST,
+                route,
+                Some("application/json"),
+                Body::from("not-json"),
+            )
+            .await;
+        let message = response.assert_error(StatusCode::BAD_REQUEST);
+        assert!(message.starts_with("invalid request body: "));
+        let response = app.post_json(route, json!([])).await;
+        let message = response.assert_error(StatusCode::BAD_REQUEST);
+        assert_eq!(message, "request body must be a JSON object");
+        let response = app.post_json(route, json!({})).await;
+        let message = response.assert_error(StatusCode::BAD_REQUEST);
+        assert_eq!(
+            message,
+            "request body must include a non-empty string `model`"
+        );
+        let response = app.post_json(route, json!({"model": 1})).await;
+        let message = response.assert_error(StatusCode::BAD_REQUEST);
+        assert_eq!(
+            message,
+            "request body must include a non-empty string `model`"
+        );
+        let response = app.post_json(route, json!({"model": ""})).await;
+        let message = response.assert_error(StatusCode::BAD_REQUEST);
+        assert_eq!(
+            message,
+            "request body must include a non-empty string `model`"
+        );
+        let response = app
+            .post_json(route, json!({"model": "missing-model"}))
+            .await;
+        response.assert_error(StatusCode::NOT_FOUND);
+        let response = app.post_json(route, json!({"model": "Bad"})).await;
+        response.assert_error(StatusCode::NOT_FOUND);
+    }
+    let unsupported = [
+        ("/v1/embeddings", "stub-model", "embedding"),
+        ("/v1/rerank", "stub-model", "rerank"),
+        ("/v1/decisions", "stub-model", "decision"),
+        ("/v1/systemone", "stub-model", "decision"),
+    ];
+    for (route, model, task) in unsupported {
+        let response = app.post_json(route, json!({"model": model})).await;
+        let message = response.assert_error(StatusCode::BAD_REQUEST);
+        assert_eq!(
+            message,
+            format!("model `{model}` does not support task `{task}`")
+        );
+    }
+    let response = app
+        .post_json("/v1/chat/completions", json!({"model": "embedding-model"}))
+        .await;
+    let message = response.assert_error(StatusCode::BAD_REQUEST);
+    assert_eq!(
+        message,
+        "model `embedding-model` does not support task `chat`"
+    );
+}
+
+#[tokio::test]
+async fn max_in_flight_is_shared_between_chat_and_embeddings() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let registry = setup_runtime_registry_with(&temp, "max_in_flight = 1\n");
+    let home = temp.path().join("home");
+    preseed_runtime_engine(&home);
+    let app = open_app(temp, Some(registry));
+    pull_model(&app, "multi-model").await;
+
+    let embed_body = json!({"model": "multi-model", "input": "hello"});
+    let payload = serde_json::to_vec(&embed_body).expect("encode embedding body");
+    let first = app
+        .raw_send(
+            Method::POST,
+            "/v1/embeddings",
+            Some("application/json"),
+            Body::from(payload),
+        )
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let chat_body = json!({
+        "model": "multi-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": false,
+    });
+    let busy = app
+        .post_json("/v1/chat/completions", chat_body.clone())
+        .await;
+    let message = busy.assert_error(StatusCode::TOO_MANY_REQUESTS);
+    assert!(message.contains("busy"));
+    drop(first);
+    let response = app.post_json("/v1/chat/completions", chat_body).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let reply = response.json();
+    assert_eq!(reply["choices"][0]["message"]["content"], "hi");
+    let response = app
+        .post("/api/v1/models/multi-model/unload", Body::empty())
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+}
 #[tokio::test]
 async fn runtime_error_paths_are_reported_as_json() {
     let temp = tempfile::tempdir().expect("create tempdir");

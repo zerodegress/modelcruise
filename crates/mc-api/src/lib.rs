@@ -10,8 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use futures_util::{StreamExt, stream};
 use mc_app::{
-    AppError, DefinitionMode, InstalledPackage, ModelSummary, ProcessSummary, Service, SourceEntry,
-    SourceSummary, is_valid_identifier,
+    AppError, DefinitionMode, InferenceResponse, InstalledPackage, ModelSummary, ProcessSummary,
+    Service, SourceEntry, SourceSummary, is_valid_identifier,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,10 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/api/v1/models/{name}/unload", post(unload_model))
         .route("/api/v1/ps", get(ps))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/rerank", post(rerank))
+        .route("/v1/decisions", post(decisions))
+        .route("/v1/systemone", post(decisions))
         .route(
             "/api/v1/models/{name}",
             get(show_model).delete(delete_model),
@@ -433,7 +437,31 @@ async fn chat_completions(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let parsed: serde_json::Value = serde_json::from_slice(&body)
+    let (model, parsed) = parse_inference_body(&body)?;
+    let inference = state.service.chat(&model, parsed).await?;
+    inference_response(inference)
+}
+
+async fn embeddings(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+    let (model, parsed) = parse_inference_body(&body)?;
+    let inference = state.service.embed(&model, parsed).await?;
+    inference_response(inference)
+}
+
+async fn rerank(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+    let (model, parsed) = parse_inference_body(&body)?;
+    let inference = state.service.rerank(&model, parsed).await?;
+    inference_response(inference)
+}
+
+async fn decisions(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+    let (model, parsed) = parse_inference_body(&body)?;
+    let inference = state.service.decide(&model, parsed).await?;
+    inference_response(inference)
+}
+
+fn parse_inference_body(body: &[u8]) -> Result<(String, serde_json::Value), ApiError> {
+    let parsed: serde_json::Value = serde_json::from_slice(body)
         .map_err(|error| ApiError(AppError::Invalid(format!("invalid request body: {error}"))))?;
     let object = parsed.as_object().ok_or_else(|| {
         ApiError(AppError::Invalid(
@@ -450,8 +478,11 @@ async fn chat_completions(
             ))
         })?
         .to_string();
-    let chat = state.service.chat(&model, parsed).await?;
-    let (upstream, permit) = chat.into_parts();
+    Ok((model, parsed))
+}
+
+fn inference_response(inference: InferenceResponse) -> Result<Response, ApiError> {
+    let (upstream, permit) = inference.into_parts();
     let status = StatusCode::from_u16(upstream.status().as_u16())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let content_type = upstream
