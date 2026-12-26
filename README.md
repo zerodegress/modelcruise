@@ -12,13 +12,13 @@ ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axu
 - **Unified model sources & content-addressed blobs**: Pull weights from `hf://`, `ms://`, `https://`, and `file:///` URIs with glob filtering, SHA-256 verification, deduplicated blob storage, and reproducible `model.lock.json` locks.
 - **Engine & external driver packages**: Install, inspect, and remove engine and driver packages (`mc engine`, `mc driver`, `mc package`). Package removal is refused while referenced by a stored model lock.
 - **Process group supervision & config templates**: Supervise engine and driver processes together with automatic cleanup on unload, crash, or shutdown; render MiniJinja config templates at runtime and pass them via `{config}`.
-- **Image and video generation jobs**: `comfyui-http` engines run `image_generation` and `video_generation` models. Image requests are synchronous by default or asynchronous with `Prefer: respond-async`; video requests always run asynchronously. Jobs expose progress over SSE, support cancellation and artifact downloads, and are cleaned up according to their retention window.
+- **Image and video generation**: `openai-http` engines run `image_generation` models through synchronous `POST /v1/images/generations`; `comfyui-http` engines run ComfyUI workflow jobs through `POST /v1/comfyui/images/generations` and `POST /v1/comfyui/videos/generations`; `sdcpp-http` engines run sd.cpp native jobs through `POST /v1/sdcpp/images/generations` and `POST /v1/sdcpp/videos/generations`. Jobs expose progress over SSE, support cancellation and artifact downloads, and are cleaned up according to their retention window.
 - **Idle unloading & concurrency limits**:
   - Optional `[lifecycle] idle_timeout_secs` (positive integer; disabled by default) automatically unloads idle models without interrupting in-flight or streaming requests, and auto-reloads on the next inference request.
   - Optional `[lifecycle] max_in_flight` limits concurrent inference requests per model across all tasks, returning HTTP `429` when reached.
 - **Inference & management HTTP APIs**:
-  - OpenAI-compatible `POST /v1/chat/completions` (with SSE streaming), `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/audio/speech` (JSON), and `POST /v1/audio/transcriptions` (`multipart/form-data`) over `openai-http`.
-  - ComfyUI image and video generation at `POST /v1/images/generations` and `POST /v1/videos/generations` over `comfyui-http`, with persistent jobs, SSE progress at `GET /v1/jobs/{id}/events`, cancellation, and artifact downloads.
+  - OpenAI-compatible `POST /v1/chat/completions` (with SSE streaming), `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/audio/speech` (JSON), `POST /v1/audio/transcriptions` (`multipart/form-data`), and `POST /v1/images/generations` (synchronous image passthrough) over `openai-http`.
+  - ComfyUI workflow image and video generation at `POST /v1/comfyui/images/generations` and `POST /v1/comfyui/videos/generations` over `comfyui-http`, and sd.cpp native image and video generation at `POST /v1/sdcpp/images/generations` and `POST /v1/sdcpp/videos/generations` over `sdcpp-http`, both with persistent jobs, SSE progress at `GET /v1/jobs/{id}/events`, cancellation, and artifact downloads.
   - System One decisions at `POST /v1/decisions` (alias `POST /v1/systemone`) with `state` and `questions` (`noul`, `choice`, `score`) returning `answers` over `systemone-http`.
   - Strict task gating: models must declare the requested task (HTTP `400` otherwise), and model tasks must match the engine tasks and protocol at pull and load (HTTP `409` otherwise).
   - Full management API under `/api/v1`.
@@ -26,7 +26,7 @@ ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axu
 ### Current Limitations
 
 - **Loopback only**: `mc serve` refuses non-loopback bind addresses until authentication is implemented.
-- **Supported protocols and tasks**: Runtime inference supports `openai-http` (`chat`, `embedding`, `rerank`, `tts`, `asr`), `systemone-http` (`decision`), and `comfyui-http` (`image_generation`, `video_generation`). The `cli` protocol remains schema-only. All schema-defined tasks are runnable.
+- **Supported protocols and tasks**: Runtime inference supports `openai-http` (`chat`, `embedding`, `rerank`, `tts`, `asr`, `image_generation`), `systemone-http` (`decision`), `comfyui-http` (`image_generation`, `video_generation`), and `sdcpp-http` (`image_generation`, `video_generation`). The `cli` protocol remains schema-only. All schema-defined tasks are runnable.
 - **Non-chat tasks are HTTP-only**: `mc run` supports `chat` only.
 - **Explicit installation**: Packages and weights are never downloaded implicitly during `load` or inference.
 
@@ -136,7 +136,7 @@ See [docs/configuration.md](docs/configuration.md) for the complete registry lay
 - **Engines & drivers**: `GET /api/v1/engines`, `GET /api/v1/engines/{name}`, `POST /api/v1/engines/{name}/install`, `GET /api/v1/drivers`, `GET /api/v1/drivers/{name}`, `POST /api/v1/drivers/{name}/install`
 - **Packages**: `GET /api/v1/packages`, `DELETE /api/v1/packages/{kind}/{name}/{version}`
 - **Models & processes**: `GET/POST /api/v1/models`, `GET/DELETE /api/v1/models/{name}`, `POST /api/v1/models/pull` (`?dry_run=true` or NDJSON stream), `POST /api/v1/models/{name}/load`, `POST /api/v1/models/{name}/unload`, `GET /api/v1/ps`
-- **Inference**: `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/images/generations`, `POST /v1/videos/generations`, `POST /v1/decisions` (alias `POST /v1/systemone`)
+- **Inference**: `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/decisions` (alias `POST /v1/systemone`); generation: `POST /v1/images/generations` (OpenAI-compatible synchronous passthrough), `POST /v1/comfyui/images/generations`, `POST /v1/comfyui/videos/generations`, `POST /v1/sdcpp/images/generations`, `POST /v1/sdcpp/videos/generations`
 - **Generation jobs**: `GET /v1/jobs`, `GET /v1/jobs/{id}`, `GET /v1/jobs/{id}/events` (SSE), `POST /v1/jobs/{id}/cancel`, `GET /v1/jobs/{id}/files/{index}`, `POST /api/v1/prune`
 
 See [docs/api.md](docs/api.md) for request/response payloads, streaming event formats, and error status codes.

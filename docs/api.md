@@ -77,7 +77,7 @@ Errors before downloading begins (validation, missing engine/driver, source reso
 
 ## Inference API (`/v1`)
 
-All inference routes except `POST /v1/audio/transcriptions` require a JSON object body containing a non-empty string `"model"` field. `POST /v1/audio/transcriptions` requires a `multipart/form-data` body with a non-empty `model` form field and forwards the original multipart payload and `Content-Type` unchanged. The image and video generation routes also require an object `"workflow"` field, which is submitted to ComfyUI as `prompt`. If the model is installed but not currently loaded, the server loads it automatically before forwarding. Upstream HTTP status codes and `Content-Type` headers (including `text/event-stream` for SSE and audio response types) are forwarded directly for `openai-http` and `systemone-http` routes; generation routes return the job responses documented below.
+All inference routes except `POST /v1/audio/transcriptions` require a JSON object body containing a non-empty string `"model"` field. `POST /v1/audio/transcriptions` requires a `multipart/form-data` body with a non-empty `model` form field and forwards the original multipart payload and `Content-Type` unchanged. ComfyUI generation routes require a `workflow` object; sd.cpp generation routes require a JSON object whose remaining fields are sd.cpp native request fields. If the model is installed but not currently loaded, the server loads it automatically before forwarding. Upstream HTTP status codes and `Content-Type` headers (including `text/event-stream` for SSE, audio response types, and OpenAI image responses) are forwarded directly for `openai-http` and `systemone-http` routes; ComfyUI and sd.cpp generation routes return the job responses documented below.
 
 | Method & Path | Required Model Task | Upstream Protocol & Path | Notes |
 | --- | --- | --- | --- |
@@ -86,8 +86,11 @@ All inference routes except `POST /v1/audio/transcriptions` require a JSON objec
 | `POST /v1/rerank` | `rerank` | `openai-http` -> `/v1/rerank` | Document reranking payload. |
 | `POST /v1/audio/speech` | `tts` | `openai-http` -> `/v1/audio/speech` | JSON speech synthesis payload; upstream audio response bytes and `Content-Type` are forwarded. |
 | `POST /v1/audio/transcriptions` | `asr` | `openai-http` -> `/v1/audio/transcriptions` | `multipart/form-data` with a non-empty `model` field and audio payload (for example `file`); original payload and `Content-Type` are forwarded. |
-| `POST /v1/images/generations` | `image_generation` | `comfyui-http` job workflow | Requires a `workflow` object. Synchronous by default; `Prefer: respond-async` returns `202` with a job and `Location`. |
-| `POST /v1/videos/generations` | `video_generation` | `comfyui-http` job workflow | Requires a `workflow` object. Always returns `202` with a job and `Location`. |
+| `POST /v1/images/generations` | `image_generation` | `openai-http` -> `/v1/images/generations` | OpenAI-compatible image request (`model` plus upstream fields such as `prompt`, `size`, `n`). Synchronous passthrough of the upstream status, `Content-Type`, and body; no job is created and `Prefer` is not interpreted. |
+| `POST /v1/comfyui/images/generations` | `image_generation` | `comfyui-http` job workflow | Requires a `workflow` object. Returns `202 Accepted` with a Job and `Location: /v1/jobs/<id>`. |
+| `POST /v1/comfyui/videos/generations` | `video_generation` | `comfyui-http` job workflow | Requires a `workflow` object. Returns `202 Accepted` with a Job and `Location: /v1/jobs/<id>`. |
+| `POST /v1/sdcpp/images/generations` | `image_generation` | `sdcpp-http` -> `/sdcpp/v1/img_gen` | `model` plus sd.cpp native image fields. The top-level `model` is stripped before forwarding; returns `202 Accepted` with a Job and `Location: /v1/jobs/<id>`. |
+| `POST /v1/sdcpp/videos/generations` | `video_generation` | `sdcpp-http` -> `/sdcpp/v1/vid_gen` | `model` plus sd.cpp native video fields. The top-level `model` is stripped before forwarding; returns `202 Accepted` with a Job and `Location: /v1/jobs/<id>`. |
 | `POST /v1/decisions` | `decision` | `systemone-http` -> `/v1/systemone` | System One decisions (`state` + `questions` of kind `noul`, `choice`, `score` -> `answers`). |
 | `POST /v1/systemone` | `decision` | `systemone-http` -> `/v1/systemone` | Alias of `POST /v1/decisions`. |
 
@@ -148,41 +151,68 @@ Example System One response (illustrative values):
 
 ## Image and Video Generation
 
-### Request and Responses
+ModelCruise separates the OpenAI-compatible image API, ComfyUI workflow jobs, and sd.cpp native jobs so each route has one upstream protocol and request shape.
 
-Example image generation request:
+### OpenAI-Compatible Image Generation
+
+`POST /v1/images/generations` is a synchronous passthrough for `openai-http` engines. The JSON object body contains `"model"` for ModelCruise routing plus the upstream OpenAI-compatible image fields, such as `prompt` and `size`. ModelCruise forwards the body to the upstream `POST /v1/images/generations` and returns the upstream status code, `Content-Type`, and response body unchanged. No ModelCruise job is created, and `Prefer` headers are not interpreted.
+
+Example request:
 
 ```json
 {
-  "model": "example-image",
+  "model": "example-openai-image",
+  "prompt": "a lovely cat",
+  "size": "512x512"
+}
+```
+
+Example response:
+
+```json
+{
+  "created": 1730000000,
+  "output_format": "png",
+  "data": [
+    { "b64_json": "iVBORw0KGgo..." }
+  ]
+}
+```
+
+The exact fields and response shape are defined by the upstream OpenAI-compatible engine. Upstream error responses are forwarded with their original status code and body. A model whose engine protocol is not `openai-http`, or does not support `image_generation`, is rejected with `409 Conflict`.
+
+### ComfyUI Workflow Generation
+
+`POST /v1/comfyui/images/generations` and `POST /v1/comfyui/videos/generations` submit a ComfyUI workflow to a `comfyui-http` engine and immediately return `202 Accepted`, a `Location: /v1/jobs/<id>` header, and the initial Job JSON. The request body contains `"model"` and a JSON object `"workflow"`:
+
+```json
+{
+  "model": "example-comfyui",
   "workflow": {
     "1": { "class_type": "ExampleNode", "inputs": {} }
   }
 }
 ```
 
-`POST /v1/images/generations` is synchronous by default: the server waits for the job to finish and returns `200 OK` on completion:
+A missing or non-object `workflow` returns `400 Bad Request`, as does a model that does not declare the route's task. A model whose engine protocol is not `comfyui-http` returns `409 Conflict`. Follow the job endpoints below for progress, cancellation, and artifacts.
+
+### sd.cpp Native Generation
+
+`POST /v1/sdcpp/images/generations` and `POST /v1/sdcpp/videos/generations` submit a native sd.cpp job to a `sdcpp-http` engine and immediately return `202 Accepted`, a `Location: /v1/jobs/<id>` header, and the initial Job JSON. The body contains the top-level ModelCruise `"model"` field plus sd.cpp native request fields. ModelCruise removes the top-level `"model"` field and forwards the remaining JSON object to `POST /sdcpp/v1/img_gen` or `POST /sdcpp/v1/vid_gen` respectively.
+
+Example image request:
 
 ```json
 {
-  "created": 1730000000,
-  "model": "example-image",
-  "job": "job-example",
-  "data": [
-    {
-      "url": "/v1/jobs/job-example/files/0",
-      "filename": "example.png",
-      "content_type": "image/png",
-      "size": 12345,
-      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    }
-  ]
+  "model": "example-sdcpp",
+  "prompt": "a lovely cat",
+  "width": 512,
+  "height": 512,
+  "sample_params": { "sample_steps": 4 }
 }
 ```
 
-`created` is the job creation time in Unix seconds, and each `data` entry describes one stored artifact. A synchronous request returns `502 Bad Gateway` with the job error when the job fails and `409 Conflict` when the job is cancelled.
-
-Send a `Prefer: respond-async` header (a case-insensitive token, optionally combined with other comma-separated preferences such as `wait=5`) to receive `202 Accepted`, a `Location: /v1/jobs/<id>` header, and the initial Job JSON. `POST /v1/videos/generations` accepts the same body shape and always responds `202 Accepted` with `Location` and the initial Job JSON. Use the job endpoints below to follow asynchronous work.
+Because the top-level `model` field is reserved for ModelCruise routing, sd.cpp's native top-level `model` model-selection object cannot be supplied through this route; the upstream uses its current server model. A missing `model`, a non-object JSON body, or a model that does not declare the route's task returns `400 Bad Request`. A model whose engine protocol is not `sdcpp-http` returns `409 Conflict`. Follow the job endpoints below for progress, cancellation, and artifacts.
 
 ### Job Object and Statuses
 
@@ -214,11 +244,11 @@ Example completed job:
 
 - `id`, `model`, `task`: job identity and the requested generation task (`image_generation` or `video_generation`).
 - `status`: one of `queued`, `running`, `completed`, `failed`, or `cancelled`.
-- `progress`: normalized advisory progress from `0.0` to `1.0` (`1.0` only when completed). Running progress starts at `0.05`, moves to `0.25` once the ComfyUI prompt is submitted, and may use queue hints before completion.
+- `progress`: normalized advisory progress from `0.0` to `1.0` (`1.0` only when completed). Running progress starts at `0.05`, moves to `0.25` once the upstream job is submitted, and then follows adapter hints: ComfyUI queue/history state, or sd.cpp stage and sampling counts. Progress is advisory.
 - `created_at`, `started_at`, `finished_at`: Unix timestamps in seconds. `started_at`, `finished_at`, and `error` are omitted when unset.
 - `error`: human-readable failure message for failed jobs.
 - `retention_secs`: effective retention window used for pruning this job.
-- `files`: stored artifacts, each with `index`, original `filename`, `content_type`, `size` in bytes, `sha256`, and the download `url`. `content_type` comes from the ComfyUI download response, falling back to the filename extension when the upstream type is missing or `application/octet-stream`.
+- `files`: stored artifacts, each with `index`, `filename`, `content_type`, `size` in bytes, `sha256`, and the download `url`. For ComfyUI artifacts, `content_type` comes from the `/view` download response, falling back to the filename extension when the upstream type is missing or `application/octet-stream`. For sd.cpp artifacts, `content_type` comes from `result.mime_type` for videos when present and otherwise from `result.output_format`; images are stored as `image-<index>.<ext>` and videos as `video-0.<ext>`.
 
 Job records are persisted atomically under `$MC_HOME/jobs/<id>/job.json` and artifacts under `$MC_HOME/jobs/<id>/files/<index>`. When the server restarts, any persisted `queued` or `running` job is marked `failed` with the error `job interrupted by server restart`; generation jobs are not resumed or retried automatically.
 
@@ -249,7 +279,7 @@ Intermediate updates may be coalesced for a slow consumer, but the stream always
 
 #### Cancellation
 
-`POST /v1/jobs/{id}/cancel` marks an active job `cancelled`, records `finished_at`, signals the worker to stop polling, and attempts to cancel the upstream ComfyUI prompt. The worker does not overwrite a cancelled job if it finishes later. Upstream cancellation is best effort: the server calls `POST /queue` with `{"delete":[prompt_id]}` and `POST /interrupt` with `{"prompt_id": prompt_id}`; an error is reported only when both requests fail at the network level.
+`POST /v1/jobs/{id}/cancel` marks an active job `cancelled`, records `finished_at`, signals the worker to stop polling, and attempts to cancel the upstream job. The worker does not overwrite a cancelled job if it finishes later. Upstream cancellation is best effort. For ComfyUI, the server calls `POST /queue` with `{"delete":[prompt_id]}` and `POST /interrupt` with `{"prompt_id": prompt_id}` (an error is reported only when both requests fail at the network level). For sd.cpp, the server calls `POST /sdcpp/v1/jobs/{id}/cancel` with no request body; failures do not revert the cancelled Job.
 
 ### ComfyUI Upstream Workflow
 
@@ -263,9 +293,22 @@ A `comfyui-http` engine is expected to expose a loopback HTTP API compatible wit
 
 While a job runs, it counts toward the model's `max_in_flight` concurrency limit and keeps the model from being idle-unloaded until polling and artifact downloads finish.
 
+### sd.cpp Native Upstream Workflow
+
+A `sdcpp-http` engine is expected to expose the sd.cpp native API under `/sdcpp/v1`:
+
+- `POST /sdcpp/v1/img_gen` and `POST /sdcpp/v1/vid_gen` accept native generation request bodies without ModelCruise's routing `model` field. A successful submission returns `202 Accepted` with a JSON object containing a non-empty string `id` (typically alongside `kind`, `status`, `created`, and `poll_url`).
+- `GET /sdcpp/v1/jobs/{id}` returns the current job status. ModelCruise treats `queued` and `generating` as running, `completed` as success, `failed` as failure using `error.message` (falling back to `error.code` or the string form), and `cancelled` as cancellation. Unknown statuses fail the job.
+- Running jobs may include a `progress` object with fields such as `stage`, `completed`, and `total`. ModelCruise maps hints to advisory progress values: `queued`/`waiting` -> `0.02`; `preparing`/`conditioning`/`vae_encode` -> `0.05`; `sampling` -> `0.1 + 0.7 * completed / total`, or `0.25` without counts; `vae_decode`/`audio_decode`/`upscaling`/`adetailer` -> `0.9`; `encoding` -> `0.95`.
+- Completed image results contain `result.output_format` and `result.images[]` entries with `b64_json`; artifacts are stored as `image-<index>.<ext>`. Completed video results contain `result.output_format`, optional `result.mime_type`, and `result.b64_json`; the artifact is stored as `video-0.<ext>`. Missing or invalid base64 data, or a completed job without result artifacts, fails the job.
+- Cancellation calls `POST /sdcpp/v1/jobs/{id}/cancel` with no request body.
+
+While an sd.cpp job runs, it counts toward the model's `max_in_flight` concurrency limit and keeps the model from being idle-unloaded until polling and artifact decoding finish.
+
+sd.cpp also exposes OpenAI-compatible `/v1/...` and Stable Diffusion WebUI `/sdapi/v1/...` APIs alongside the native `/sdcpp/v1/...` API. An `openai-http` engine can target sd.cpp's OpenAI-compatible `/v1/images/generations` for the synchronous route; the `sdcpp-http` protocol uses the native asynchronous API so ModelCruise can provide persistent jobs, progress, cancellation, and video artifacts.
+
 ### Job Retention and Pruning
 
 The effective retention window is the engine's optional `[lifecycle] job_retention_secs` setting, defaulting to `86400` seconds (one day). Each job records that value at submission. Terminal jobs (`completed`, `failed`, `cancelled`) older than their retention window—measured from `finished_at`, or `created_at` when `finished_at` is absent—are deleted together with their artifact directory. Queued and running jobs are never pruned. Expired terminal jobs are also cleaned lazily when job endpoints are used.
 
 `POST /api/v1/prune` accepts an optional JSON body; an empty body or `{}` uses each job's own `retention_secs`, while `{"older_than_secs": N}` overrides the threshold with a positive number of seconds (`0` returns `400 Bad Request`). It returns `{"removed": ["<job-id>", ...]}`.
-
