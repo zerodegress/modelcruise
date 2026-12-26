@@ -315,13 +315,13 @@ impl JobManager {
             return Ok(None);
         }
         let before = job.clone();
-        if !update(&mut job) || *job == before {
-            return Ok(None);
-        }
-        persist_job(&self.record_path(id), &job)?;
+        let changed = update(&mut job) && *job != before;
         let snapshot = job.clone();
         drop(job);
-        let _ = shared.updates.send_replace(snapshot.clone());
+        if changed {
+            persist_job(&self.record_path(id), &snapshot)?;
+            let _ = shared.updates.send_replace(snapshot.clone());
+        }
         Ok(Some(snapshot))
     }
 
