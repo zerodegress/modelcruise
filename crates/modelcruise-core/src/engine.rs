@@ -40,7 +40,7 @@ impl Protocol {
             (self, task),
             (
                 Self::OpenaiHttp,
-                Task::Chat | Task::Embedding | Task::Rerank
+                Task::Chat | Task::Embedding | Task::Rerank | Task::Tts | Task::Asr
             ) | (Self::SystemoneHttp, Task::Decision)
         )
     }
