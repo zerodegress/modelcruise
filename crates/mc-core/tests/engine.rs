@@ -145,6 +145,7 @@ fn minimal_engine_uses_defaults() {
     assert_eq!(engine.lifecycle.ready_timeout_secs, None);
     assert_eq!(engine.lifecycle.shutdown_grace_secs, None);
     assert_eq!(engine.lifecycle.max_in_flight, None);
+    assert_eq!(engine.lifecycle.idle_timeout_secs, None);
     assert_eq!(engine.resources.gpu, None);
     assert_eq!(engine.resources.min_vram, None);
     assert_eq!(engine.template, None);
@@ -407,6 +408,29 @@ fn lifecycle_values_must_be_positive_and_non_blank() {
         "\n[lifecycle]\nready_timeout_secs = -1\n",
     ));
     assert!(!message.is_empty());
+}
+
+#[test]
+fn lifecycle_idle_timeout_secs_parses_and_validates() {
+    let engine = engine_with_tables("\n[lifecycle]\nidle_timeout_secs = 30\n").unwrap();
+    assert_eq!(engine.lifecycle.idle_timeout_secs, Some(30));
+    let issues = expect_issues(engine_with_tables("\n[lifecycle]\nidle_timeout_secs = 0\n"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "lifecycle.idle_timeout_secs", "greater than 0");
+    let message = expect_parse_error(engine_with_tables(
+        "\n[lifecycle]\nidle_timeout_secs = -1\n",
+    ));
+    assert!(!message.is_empty());
+}
+
+#[test]
+fn lifecycle_idle_timeout_secs_serialization_omits_none_and_writes_some() {
+    let without = engine_with_tables("").unwrap();
+    let value = serde_json::to_value(&without.lifecycle).unwrap();
+    assert!(value.get("idle_timeout_secs").is_none());
+    let with = engine_with_tables("\n[lifecycle]\nidle_timeout_secs = 30\n").unwrap();
+    let value = serde_json::to_value(&with.lifecycle).unwrap();
+    assert_eq!(value["idle_timeout_secs"], serde_json::json!(30));
 }
 
 #[test]

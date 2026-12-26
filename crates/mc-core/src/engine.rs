@@ -299,6 +299,8 @@ pub struct LifecycleConfig {
     pub shutdown_grace_secs: Option<u64>,
     #[serde(default)]
     pub max_in_flight: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
 }
 
 impl Validate for LifecycleConfig {
@@ -316,6 +318,10 @@ impl Validate for LifecycleConfig {
         if self.max_in_flight == Some(0) {
             let message = "must be greater than 0";
             issues.push(ValidationIssue::new("max_in_flight", message));
+        }
+        if self.idle_timeout_secs == Some(0) {
+            let message = "must be greater than 0";
+            issues.push(ValidationIssue::new("idle_timeout_secs", message));
         }
         issues
     }
