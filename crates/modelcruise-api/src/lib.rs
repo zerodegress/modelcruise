@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -48,6 +48,11 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
+        .route("/v1/audio/speech", post(speech))
+        .route(
+            "/v1/audio/transcriptions",
+            post(transcriptions).layer(DefaultBodyLimit::disable()),
+        )
         .route("/v1/decisions", post(decisions))
         .route("/v1/systemone", post(decisions))
         .route(
@@ -454,6 +459,30 @@ async fn rerank(State(state): State<AppState>, body: Bytes) -> Result<Response, 
     inference_response(inference)
 }
 
+async fn speech(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+    let (model, parsed) = parse_inference_body(&body)?;
+    let inference = state.service.tts(&model, parsed).await?;
+    inference_response(inference)
+}
+
+async fn transcriptions(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            ApiError(AppError::Invalid(
+                "request content type must be multipart/form-data".to_string(),
+            ))
+        })?;
+    let model = parse_multipart_model(content_type, &body)?;
+    let inference = state.service.asr(&model, content_type, &body).await?;
+    inference_response(inference)
+}
+
 async fn decisions(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let (model, parsed) = parse_inference_body(&body)?;
     let inference = state.service.decide(&model, parsed).await?;
@@ -479,6 +508,180 @@ fn parse_inference_body(body: &[u8]) -> Result<(String, serde_json::Value), ApiE
         })?
         .to_string();
     Ok((model, parsed))
+}
+
+fn parse_multipart_boundary(content_type: &str) -> Result<String, ApiError> {
+    let mut parts = content_type.split(';');
+    let media_type = parts.next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("multipart/form-data") {
+        return Err(ApiError(AppError::Invalid(
+            "request content type must be multipart/form-data".to_string(),
+        )));
+    }
+    for parameter in parts {
+        let Some((name, raw_value)) = parameter.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        let trimmed = raw_value.trim();
+        let value = trimmed
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or(trimmed);
+        if !value.is_empty() {
+            return Ok(value.to_string());
+        }
+    }
+    Err(ApiError(AppError::Invalid(
+        "multipart request must include a boundary".to_string(),
+    )))
+}
+
+fn invalid_multipart() -> ApiError {
+    ApiError(AppError::Invalid(
+        "invalid multipart request body".to_string(),
+    ))
+}
+
+fn missing_multipart_model() -> ApiError {
+    ApiError(AppError::Invalid(
+        "multipart request must include a non-empty `model` field".to_string(),
+    ))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from >= haystack.len() || haystack.len() - from < needle.len() {
+        return None;
+    }
+    let last = haystack.len() - needle.len();
+    (from..=last).find(|&index| &haystack[index..index + needle.len()] == needle)
+}
+
+fn consume_line_break(body: &[u8], position: usize) -> Option<usize> {
+    if body[position..].starts_with(b"\r\n") {
+        Some(position + 2)
+    } else if body[position..].starts_with(b"\n") {
+        Some(position + 1)
+    } else {
+        None
+    }
+}
+
+fn unquote_header_value(value: &str) -> String {
+    let trimmed = value.trim();
+    let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return trimmed.to_string();
+    };
+    let mut result = String::new();
+    let mut characters = inner.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            if let Some(next) = characters.next() {
+                result.push(next);
+            }
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
+fn disposition_parameter(value: &str, parameter: &str) -> Option<String> {
+    for segment in value.split(';').skip(1) {
+        let Some((name, raw_value)) = segment.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case(parameter) {
+            return Some(unquote_header_value(raw_value));
+        }
+    }
+    None
+}
+
+fn part_field_name(headers: &str) -> Option<String> {
+    for line in headers.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-disposition") {
+            return disposition_parameter(value, "name");
+        }
+    }
+    None
+}
+
+fn find_part_headers(body: &[u8], start: usize) -> Option<(usize, usize)> {
+    let crlf = find_bytes(body, b"\r\n\r\n", start).map(|index| (index, index + 4));
+    let lf = find_bytes(body, b"\n\n", start).map(|index| (index, index + 2));
+    match (crlf, lf) {
+        (Some(left), Some(right)) => Some(if left.0 <= right.0 { left } else { right }),
+        (Some(found), None) | (None, Some(found)) => Some(found),
+        (None, None) => None,
+    }
+}
+
+fn find_next_multipart_boundary(
+    body: &[u8],
+    start: usize,
+    delimiter: &[u8],
+) -> Option<(usize, usize)> {
+    let mut needle = Vec::with_capacity(delimiter.len() + 1);
+    needle.push(b'\n');
+    needle.extend_from_slice(delimiter);
+    let mut from = start;
+    while let Some(index) = find_bytes(body, &needle, from) {
+        let delimiter_start = index + 1;
+        let content_end = if index > start && body[index - 1] == b'\r' {
+            index - 1
+        } else {
+            index
+        };
+        if content_end >= start {
+            return Some((content_end, delimiter_start));
+        }
+        from = index + 1;
+    }
+    None
+}
+
+fn parse_multipart_model(content_type: &str, body: &[u8]) -> Result<String, ApiError> {
+    let boundary = parse_multipart_boundary(content_type)?;
+    let delimiter = format!("--{boundary}");
+    let delimiter_bytes = delimiter.as_bytes();
+    if !body.starts_with(delimiter_bytes) {
+        return Err(invalid_multipart());
+    }
+    let mut position = delimiter_bytes.len();
+    let mut model: Option<String> = None;
+    loop {
+        if body[position..].starts_with(b"--") {
+            break;
+        }
+        position = consume_line_break(body, position).ok_or_else(invalid_multipart)?;
+        let (header_end, content_start) =
+            find_part_headers(body, position).ok_or_else(invalid_multipart)?;
+        let headers = String::from_utf8_lossy(&body[position..header_end]);
+        let field_name = part_field_name(&headers).ok_or_else(invalid_multipart)?;
+        let (content_end, delimiter_start) =
+            find_next_multipart_boundary(body, content_start, delimiter_bytes)
+                .ok_or_else(invalid_multipart)?;
+        if field_name == "model" && model.is_none() {
+            let value = std::str::from_utf8(&body[content_start..content_end])
+                .map_err(|_| invalid_multipart())?;
+            if value.is_empty() {
+                return Err(missing_multipart_model());
+            }
+            model = Some(value.to_string());
+        }
+        position = delimiter_start + delimiter_bytes.len();
+    }
+    model.ok_or_else(missing_multipart_model)
 }
 
 fn inference_response(inference: InferenceResponse) -> Result<Response, ApiError> {

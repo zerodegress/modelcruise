@@ -105,6 +105,29 @@ fn handle(mut stream: TcpStream, alias: &str) -> std::io::Result<()> {
         write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
         return Ok(());
     }
+    if method == "POST" && path == "/v1/audio/speech" {
+        let text = String::from_utf8_lossy(&body);
+        if !text.contains(alias) {
+            write_response(&mut stream, 400, "application/json", b"{\"error\":\"missing model\"}")?;
+            return Ok(());
+        }
+        let payload = format!("ID3{}", alias);
+        write_response(&mut stream, 200, "audio/mpeg", payload.as_bytes())?;
+        return Ok(());
+    }
+    if method == "POST" && path == "/v1/audio/transcriptions" {
+        let text = String::from_utf8_lossy(&body);
+        if !text.contains("name=\"model\"")
+            || !text.contains(alias)
+            || !text.contains("RIFF-audio-bytes")
+        {
+            write_response(&mut stream, 400, "application/json", b"{\"error\":\"invalid multipart\"}")?;
+            return Ok(());
+        }
+        let payload = format!("{{\"text\":\"transcribed by {}\"}}", escape_json(alias));
+        write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
+        return Ok(());
+    }
     if method == "POST" && path == "/v1/systemone" {
         let payload = "{\"noul\":{\"probability\":0.8},\"choice\":{\"answer\":\"yes\",\"probabilities\":{\"yes\":0.8,\"no\":0.2},\"confidence\":0.8},\"score\":{\"value\":0.5,\"probabilities\":[0.1,0.4,0.5],\"legend\":[\"low\",\"mid\",\"high\"],\"confidence\":0.5},\"usage\":{\"prompt_tokens\":4,\"total_tokens\":4}}";
         write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
@@ -287,7 +310,7 @@ fn setup_runtime_registry_with(temp: &TempDir, extra_lifecycle: &str) -> PathBuf
         b"schema = 1\nname = \"fixtures\"\ndescription = \"Runtime test registry\"\n",
     );
     let engine_toml = format!(
-        "schema = 1\nname = \"llama.cpp\"\ndescription = \"Stub llama.cpp engine\"\ntasks = [\"chat\", \"embedding\", \"rerank\"]\nprotocol = \"openai-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n{extra_lifecycle}",
+        "schema = 1\nname = \"llama.cpp\"\ndescription = \"Stub llama.cpp engine\"\ntasks = [\"chat\", \"embedding\", \"rerank\", \"tts\", \"asr\"]\nprotocol = \"openai-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n{extra_lifecycle}",
         stub.to_string_lossy()
     );
     write_file(
@@ -325,6 +348,8 @@ fn setup_runtime_registry_with(temp: &TempDir, extra_lifecycle: &str) -> PathBuf
     write_model_entry("stub-model", "\"chat\"", "llama.cpp", ">=b7000");
     write_model_entry("embedding-model", "\"embedding\"", "llama.cpp", ">=b7000");
     write_model_entry("rerank-model", "\"rerank\"", "llama.cpp", ">=b7000");
+    write_model_entry("tts-model", "\"tts\"", "llama.cpp", ">=b7000");
+    write_model_entry("asr-model", "\"asr\"", "llama.cpp", ">=b7000");
     write_model_entry(
         "multi-model",
         "\"chat\", \"embedding\"",
@@ -664,6 +689,12 @@ async fn pull_model(app: &TestApp, name: &str) {
     assert_eq!(response.status, StatusCode::OK);
 }
 
+fn multipart_body(boundary: &str, model: &str, audio: &str) -> String {
+    format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n{audio}\r\n--{boundary}--\r\n"
+    )
+}
+
 #[tokio::test]
 async fn embeddings_and_rerank_endpoints_forward_to_upstream() {
     let temp = tempfile::tempdir().expect("create tempdir");
@@ -778,6 +809,203 @@ async fn decisions_and_systemone_alias_use_systemone_contract() {
 }
 
 #[tokio::test]
+async fn speech_and_transcription_endpoints_forward_to_upstream() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let app = open_runtime_app(temp);
+    pull_model(&app, "tts-model").await;
+    pull_model(&app, "asr-model").await;
+
+    let response = app
+        .post_json(
+            "/v1/audio/speech",
+            json!({
+                "model": "tts-model",
+                "input": "hello",
+                "voice": "alloy",
+                "response_format": "mp3",
+            }),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some("audio/mpeg"));
+    assert_eq!(response.body, b"ID3tts-model");
+
+    let boundary = "audio-boundary";
+    let content_type = format!("multipart/form-data; boundary=\"{boundary}\"");
+    let payload = multipart_body(boundary, "asr-model", "RIFF-audio-bytes");
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some(&content_type),
+            Body::from(payload),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some("application/json"));
+    assert_eq!(response.json(), json!({"text": "transcribed by asr-model"}));
+
+    let large_audio = format!("RIFF-audio-bytes{}", "a".repeat(2 * 1024 * 1024));
+    let large_payload = multipart_body(boundary, "asr-model", &large_audio);
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some(&content_type),
+            Body::from(large_payload),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!({"text": "transcribed by asr-model"}));
+
+    let response = app.get("/api/v1/ps").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let ps = response.json();
+    let entries = ps["models"].as_array().expect("ps models");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["name"], "asr-model");
+    assert_eq!(entries[1]["name"], "tts-model");
+    for name in ["asr-model", "tts-model"] {
+        let uri = format!("/api/v1/models/{name}/unload");
+        let response = app.post(&uri, Body::empty()).await;
+        assert_eq!(response.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn transcriptions_validate_multipart_and_task_gates() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let app = open_runtime_app(temp);
+    pull_model(&app, "stub-model").await;
+
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            None,
+            Body::from("payload"),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::BAD_REQUEST),
+        "request content type must be multipart/form-data"
+    );
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some("application/json"),
+            Body::from("{\"model\":\"stub-model\"}"),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::BAD_REQUEST),
+        "request content type must be multipart/form-data"
+    );
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some("multipart/form-data"),
+            Body::from("payload"),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::BAD_REQUEST),
+        "multipart request must include a boundary"
+    );
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some("multipart/form-data; boundary=audio-boundary"),
+            Body::from("not-multipart"),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::BAD_REQUEST),
+        "invalid multipart request body"
+    );
+    let truncated =
+        "--audio-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstub-model\r\n";
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some("multipart/form-data; boundary=audio-boundary"),
+            Body::from(truncated),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::BAD_REQUEST),
+        "invalid multipart request body"
+    );
+    let without_model = "--audio-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\nRIFF-audio-bytes\r\n--audio-boundary--\r\n";
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some("multipart/form-data; boundary=audio-boundary"),
+            Body::from(without_model),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::BAD_REQUEST),
+        "multipart request must include a non-empty `model` field"
+    );
+    let empty_model = multipart_body("audio-boundary", "", "RIFF-audio-bytes");
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some("multipart/form-data; boundary=audio-boundary"),
+            Body::from(empty_model),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::BAD_REQUEST),
+        "multipart request must include a non-empty `model` field"
+    );
+    let bad_model = multipart_body("audio-boundary", "Bad", "RIFF-audio-bytes");
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some("multipart/form-data; boundary=audio-boundary"),
+            Body::from(bad_model),
+        )
+        .await;
+    let message = response.assert_error(StatusCode::NOT_FOUND);
+    assert!(message.contains("Bad"));
+    assert!(message.contains("not found"));
+    let missing_model = multipart_body("audio-boundary", "missing-model", "RIFF-audio-bytes");
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some("multipart/form-data; boundary=audio-boundary"),
+            Body::from(missing_model),
+        )
+        .await;
+    let message = response.assert_error(StatusCode::NOT_FOUND);
+    assert!(message.contains("missing-model"));
+    assert!(message.contains("is not installed"));
+    let unsupported = multipart_body("audio-boundary", "stub-model", "RIFF-audio-bytes");
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Some("multipart/form-data; boundary=audio-boundary"),
+            Body::from(unsupported),
+        )
+        .await;
+    let message = response.assert_error(StatusCode::BAD_REQUEST);
+    assert!(message.contains("stub-model"));
+    assert!(message.contains("does not support task"));
+    assert!(message.contains("asr"));
+}
+
+#[tokio::test]
 async fn structured_endpoints_validate_envelope_and_tasks() {
     let temp = tempfile::tempdir().expect("create tempdir");
     let app = open_runtime_app(temp);
@@ -786,6 +1014,7 @@ async fn structured_endpoints_validate_envelope_and_tasks() {
     let routes = [
         "/v1/embeddings",
         "/v1/rerank",
+        "/v1/audio/speech",
         "/v1/decisions",
         "/v1/systemone",
     ];
@@ -831,6 +1060,7 @@ async fn structured_endpoints_validate_envelope_and_tasks() {
     let unsupported = [
         ("/v1/embeddings", "stub-model", "embedding"),
         ("/v1/rerank", "stub-model", "rerank"),
+        ("/v1/audio/speech", "stub-model", "tts"),
         ("/v1/decisions", "stub-model", "decision"),
         ("/v1/systemone", "stub-model", "decision"),
     ];
