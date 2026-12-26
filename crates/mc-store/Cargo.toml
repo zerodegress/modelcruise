@@ -2,6 +2,10 @@
 name = "mc-store"
 version.workspace = true
 edition.workspace = true
+description = "Filesystem store, atomic writes, and content-addressed blob storage for ModelCruise."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [lints]
 workspace = true

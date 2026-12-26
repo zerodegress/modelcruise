@@ -2,6 +2,10 @@
 name = "mc-api"
 version.workspace = true
 edition.workspace = true
+description = "Axum HTTP API for ModelCruise management and inference."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [lints]
 workspace = true
@@ -10,7 +14,7 @@ workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
-mc-app = { path = "../mc-app" }
+mc-app = { path = "../mc-app", version = "0.1.0" }
 serde.workspace = true
 futures-util.workspace = true
 thiserror.workspace = true

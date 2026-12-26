@@ -2,12 +2,16 @@
 name = "mc-engines"
 version.workspace = true
 edition.workspace = true
+description = "Engine and driver command assembly and config template rendering for ModelCruise."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-mc-core = { path = "../mc-core" }
+mc-core = { path = "../mc-core", version = "0.1.0" }
 toml.workspace = true
 thiserror.workspace = true
 minijinja.workspace = true

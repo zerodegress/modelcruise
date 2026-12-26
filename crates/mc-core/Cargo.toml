@@ -2,6 +2,10 @@
 name = "mc-core"
 version.workspace = true
 edition.workspace = true
+description = "Core schemas, validation, version schemes, and resolution for ModelCruise."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [lints]
 workspace = true

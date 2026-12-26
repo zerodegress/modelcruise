@@ -21,3 +21,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Inference endpoints: `POST /v1/chat/completions` (with SSE when `stream` is `true`), `POST /v1/embeddings`, `POST /v1/rerank` over `openai-http`, and `POST /v1/decisions` (alias `POST /v1/systemone`) over `systemone-http` for `noul`, `choice`, and `score` questions.
   - Strict task/protocol validation at pull and load (`409 Conflict`) and per-request task gating at inference (`400 Bad Request`).
 - **Project documentation**: Rule-based `AGENTS.md` and reference documentation in `docs/architecture.md`, `docs/configuration.md`, and `docs/api.md`.
+- **License and packaging metadata**: Apache-2.0 license at the repository root with Cargo package metadata (`license`, `repository`, `readme`, descriptions, and versioned internal dependencies) for GitHub releases and crates.io packaging.

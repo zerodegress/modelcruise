@@ -2,13 +2,17 @@
 name = "mc-sources"
 version.workspace = true
 edition.workspace = true
+description = "Registry loading, Git sources, model fetching, and package installation for ModelCruise."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-mc-core = { path = "../mc-core" }
-mc-store = { path = "../mc-store" }
+mc-core = { path = "../mc-core", version = "0.1.0" }
+mc-store = { path = "../mc-store", version = "0.1.0" }
 serde.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
