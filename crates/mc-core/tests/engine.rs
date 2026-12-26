@@ -560,3 +560,57 @@ fn engine_template_serialization_roundtrips_and_omits_none() {
     let value = serde_json::to_value(&without_template).unwrap();
     assert!(value.get("template").is_none());
 }
+
+#[test]
+fn protocol_as_str_matches_contract_names() {
+    let cases = [
+        (Protocol::OpenaiHttp, "openai-http"),
+        (Protocol::SystemoneHttp, "systemone-http"),
+        (Protocol::ComfyuiHttp, "comfyui-http"),
+        (Protocol::Cli, "cli"),
+    ];
+    for (protocol, expected) in cases {
+        assert_eq!(protocol.as_str(), expected);
+    }
+}
+
+#[test]
+fn protocol_supports_task_truth_table() {
+    let cases = [
+        (Protocol::OpenaiHttp, Task::Chat, true),
+        (Protocol::OpenaiHttp, Task::Embedding, true),
+        (Protocol::OpenaiHttp, Task::Rerank, true),
+        (Protocol::OpenaiHttp, Task::Decision, false),
+        (Protocol::OpenaiHttp, Task::Tts, false),
+        (Protocol::OpenaiHttp, Task::Asr, false),
+        (Protocol::OpenaiHttp, Task::ImageGeneration, false),
+        (Protocol::OpenaiHttp, Task::VideoGeneration, false),
+        (Protocol::SystemoneHttp, Task::Chat, false),
+        (Protocol::SystemoneHttp, Task::Embedding, false),
+        (Protocol::SystemoneHttp, Task::Rerank, false),
+        (Protocol::SystemoneHttp, Task::Decision, true),
+        (Protocol::SystemoneHttp, Task::Tts, false),
+        (Protocol::SystemoneHttp, Task::Asr, false),
+        (Protocol::SystemoneHttp, Task::ImageGeneration, false),
+        (Protocol::SystemoneHttp, Task::VideoGeneration, false),
+        (Protocol::ComfyuiHttp, Task::Chat, false),
+        (Protocol::ComfyuiHttp, Task::Embedding, false),
+        (Protocol::ComfyuiHttp, Task::Rerank, false),
+        (Protocol::ComfyuiHttp, Task::Decision, false),
+        (Protocol::ComfyuiHttp, Task::Tts, false),
+        (Protocol::ComfyuiHttp, Task::Asr, false),
+        (Protocol::ComfyuiHttp, Task::ImageGeneration, false),
+        (Protocol::ComfyuiHttp, Task::VideoGeneration, false),
+        (Protocol::Cli, Task::Chat, false),
+        (Protocol::Cli, Task::Embedding, false),
+        (Protocol::Cli, Task::Rerank, false),
+        (Protocol::Cli, Task::Decision, false),
+        (Protocol::Cli, Task::Tts, false),
+        (Protocol::Cli, Task::Asr, false),
+        (Protocol::Cli, Task::ImageGeneration, false),
+        (Protocol::Cli, Task::VideoGeneration, false),
+    ];
+    for (protocol, task, expected) in cases {
+        assert_eq!(protocol.supports(task), expected, "{protocol:?} {task:?}");
+    }
+}

@@ -25,6 +25,27 @@ pub enum Protocol {
     Cli,
 }
 
+impl Protocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenaiHttp => "openai-http",
+            Self::SystemoneHttp => "systemone-http",
+            Self::ComfyuiHttp => "comfyui-http",
+            Self::Cli => "cli",
+        }
+    }
+
+    pub fn supports(&self, task: Task) -> bool {
+        matches!(
+            (self, task),
+            (
+                Self::OpenaiHttp,
+                Task::Chat | Task::Embedding | Task::Rerank
+            ) | (Self::SystemoneHttp, Task::Decision)
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VersionSchemeName {
