@@ -20,7 +20,7 @@ M3 vertical slice. Only the following capabilities exist:
 - Structured tasks are available over HTTP only; `mc run` remains chat-only.
 - Management API under `/api/v1`.
 
-Non-loopback binding is refused until authentication exists. The runtime supports `openai-http` (chat, embedding, rerank) and `systemone-http` (decision); other protocols and tasks are not yet supported. Package removal is refused while a stored model lock references the package.
+Non-loopback binding is refused until authentication exists. The runtime supports `openai-http` (`chat`, `embedding`, `rerank`) and `systemone-http` (`decision`); other protocols and tasks are not yet supported. Package removal is refused while a stored model lock references the package.
 
 ## Usage
 
