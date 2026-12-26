@@ -202,6 +202,15 @@ impl Service {
         .await
     }
 
+    pub async fn image(
+        &self,
+        name: &str,
+        body: serde_json::Value,
+    ) -> Result<InferenceResponse, AppError> {
+        self.infer_task(name, Task::ImageGeneration, InferencePayload::Json(&body))
+            .await
+    }
+
     pub async fn decide(
         &self,
         name: &str,
@@ -249,6 +258,7 @@ impl Service {
             Task::Rerank => InferenceTask::Rerank,
             Task::Tts => InferenceTask::Tts,
             Task::Asr => InferenceTask::Asr,
+            Task::ImageGeneration => InferenceTask::ImageGeneration,
             Task::Decision => InferenceTask::Decision,
             other => {
                 return Err(AppError::Invalid(format!(

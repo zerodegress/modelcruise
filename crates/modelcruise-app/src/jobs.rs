@@ -5,9 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use modelcruise_core::config::parse_toml;
+use modelcruise_core::engine::Protocol;
 use modelcruise_core::model::ModelManifest;
 use modelcruise_core::model::Task;
-use modelcruise_runtime::{ComfyuiFile, ComfyuiJob, ComfyuiPoll, InferenceTask, LoadRequest};
+use modelcruise_runtime::{
+    ComfyuiJob, ComfyuiPoll, InferenceTask, LoadRequest, SdcppJob, SdcppPoll,
+};
 use modelcruise_store::write_atomic;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -452,13 +455,148 @@ impl JobManager {
     }
 }
 
+enum GenerationPayload {
+    Comfyui(serde_json::Value),
+    Sdcpp(serde_json::Value),
+}
+
+struct GenerationArtifact {
+    filename: String,
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
+enum GenerationSession {
+    Comfyui(ComfyuiJob),
+    Sdcpp(SdcppJob),
+}
+
+enum SessionPoll {
+    Running { progress: Option<f64> },
+    Completed { artifacts: Vec<GenerationArtifact> },
+    Failed { message: String },
+    Cancelled,
+}
+
+impl GenerationSession {
+    async fn poll(&self) -> Result<SessionPoll, String> {
+        match self {
+            Self::Comfyui(job) => match job.poll().await.map_err(|error| error.to_string())? {
+                ComfyuiPoll::Running { progress } => Ok(SessionPoll::Running { progress }),
+                ComfyuiPoll::Completed { files } => {
+                    if files.is_empty() {
+                        return Err(
+                            "upstream ComfyUI job completed without output files".to_string()
+                        );
+                    }
+                    let mut artifacts = Vec::with_capacity(files.len());
+                    for file in &files {
+                        let download = job
+                            .download(file)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let content_type = normalize_content_type(
+                            download.content_type.as_deref(),
+                            &file.filename,
+                        );
+                        artifacts.push(GenerationArtifact {
+                            filename: file.filename.clone(),
+                            content_type,
+                            bytes: download.bytes,
+                        });
+                    }
+                    Ok(SessionPoll::Completed { artifacts })
+                }
+                ComfyuiPoll::Failed { message } => Ok(SessionPoll::Failed { message }),
+            },
+            Self::Sdcpp(job) => match job.poll().await.map_err(|error| error.to_string())? {
+                SdcppPoll::Pending { progress } => Ok(SessionPoll::Running { progress }),
+                SdcppPoll::Completed { files } => {
+                    if files.is_empty() {
+                        return Err(
+                            "upstream sd.cpp job completed without output files".to_string()
+                        );
+                    }
+                    let artifacts = files
+                        .into_iter()
+                        .map(|file| GenerationArtifact {
+                            filename: file.filename,
+                            content_type: file.content_type,
+                            bytes: file.bytes,
+                        })
+                        .collect();
+                    Ok(SessionPoll::Completed { artifacts })
+                }
+                SdcppPoll::Failed { message } => Ok(SessionPoll::Failed { message }),
+                SdcppPoll::Cancelled => Ok(SessionPoll::Cancelled),
+            },
+        }
+    }
+
+    async fn cancel(&self) -> Result<(), String> {
+        match self {
+            Self::Comfyui(job) => job.cancel().await.map_err(|error| error.to_string()),
+            Self::Sdcpp(job) => job.cancel().await.map_err(|error| error.to_string()),
+        }
+    }
+}
+
 impl Service {
-    pub async fn submit_generation(
+    pub async fn submit_comfyui_generation(
         &self,
         name: &str,
         task: Task,
         body: serde_json::Value,
     ) -> Result<Job, AppError> {
+        self.validate_generation_model(name, task)?;
+        let object = body
+            .as_object()
+            .ok_or_else(|| AppError::Invalid("request body must be a JSON object".to_string()))?;
+        let workflow = object
+            .get("workflow")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or_else(|| {
+                AppError::Invalid("request body must include a `workflow` object".to_string())
+            })?;
+        let request = self.build_load_request(name).await?;
+        if request.engine.protocol != Protocol::ComfyuiHttp {
+            return Err(AppError::Conflict(format!(
+                "model `{name}` uses protocol `{}` and cannot run ComfyUI workflow jobs",
+                request.engine.protocol.as_str()
+            )));
+        }
+        self.create_generation_job(name, task, request, GenerationPayload::Comfyui(workflow))
+    }
+
+    pub async fn submit_sdcpp_generation(
+        &self,
+        name: &str,
+        task: Task,
+        body: serde_json::Value,
+    ) -> Result<Job, AppError> {
+        self.validate_generation_model(name, task)?;
+        let mut object = body
+            .as_object()
+            .cloned()
+            .ok_or_else(|| AppError::Invalid("request body must be a JSON object".to_string()))?;
+        object.remove("model");
+        let request = self.build_load_request(name).await?;
+        if request.engine.protocol != Protocol::SdcppHttp {
+            return Err(AppError::Conflict(format!(
+                "model `{name}` uses protocol `{}` and cannot run sd.cpp native jobs",
+                request.engine.protocol.as_str()
+            )));
+        }
+        self.create_generation_job(
+            name,
+            task,
+            request,
+            GenerationPayload::Sdcpp(serde_json::Value::Object(object)),
+        )
+    }
+
+    fn validate_generation_model(&self, name: &str, task: Task) -> Result<(), AppError> {
         if !matches!(task, Task::ImageGeneration | Task::VideoGeneration) {
             return Err(AppError::Invalid(format!(
                 "task `{}` is not a generation task",
@@ -491,17 +629,16 @@ impl Service {
                 task.as_str()
             )));
         }
-        let object = body
-            .as_object()
-            .ok_or_else(|| AppError::Invalid("request body must be a JSON object".to_string()))?;
-        let workflow = object
-            .get("workflow")
-            .filter(|value| value.is_object())
-            .cloned()
-            .ok_or_else(|| {
-                AppError::Invalid("request body must include a `workflow` object".to_string())
-            })?;
-        let request = self.build_load_request(name).await?;
+        Ok(())
+    }
+
+    fn create_generation_job(
+        &self,
+        name: &str,
+        task: Task,
+        request: LoadRequest,
+        payload: GenerationPayload,
+    ) -> Result<Job, AppError> {
         let retention_secs = request
             .engine
             .lifecycle
@@ -528,7 +665,7 @@ impl Service {
         let model = name.to_string();
         let handle = tokio::spawn(async move {
             service
-                .run_generation_job(id, model, task, workflow, request, cancel)
+                .run_generation_job(id, model, task, payload, request, cancel)
                 .await;
         });
         self.jobs.register_worker(handle);
@@ -540,12 +677,12 @@ impl Service {
         id: String,
         model: String,
         task: Task,
-        workflow: serde_json::Value,
+        payload: GenerationPayload,
         request: LoadRequest,
         mut cancel: watch::Receiver<bool>,
     ) {
         let result = self
-            .execute_generation_job(&id, &model, task, &workflow, request, &mut cancel)
+            .execute_generation_job(&id, &model, task, &payload, request, &mut cancel)
             .await;
         if let Err(message) = result
             && !*cancel.borrow()
@@ -559,7 +696,7 @@ impl Service {
         id: &str,
         model: &str,
         task: Task,
-        workflow: &serde_json::Value,
+        payload: &GenerationPayload,
         request: LoadRequest,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<(), String> {
@@ -590,11 +727,20 @@ impl Service {
             Task::VideoGeneration => InferenceTask::VideoGeneration,
             _ => return Err("unsupported generation task".to_string()),
         };
-        let session = self
-            .runtime
-            .start_comfyui_job(model, inference_task, workflow)
-            .await
-            .map_err(|error| error.to_string())?;
+        let session = match payload {
+            GenerationPayload::Comfyui(workflow) => GenerationSession::Comfyui(
+                self.runtime
+                    .start_comfyui_job(model, inference_task, workflow)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            ),
+            GenerationPayload::Sdcpp(body) => GenerationSession::Sdcpp(
+                self.runtime
+                    .start_sdcpp_job(model, inference_task, body)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            ),
+        };
         if *cancel.borrow() {
             let _ = session.cancel().await;
             return Ok(());
@@ -625,7 +771,7 @@ impl Service {
                 return Ok(());
             }
             match poll_result {
-                Ok(ComfyuiPoll::Running { progress }) => {
+                Ok(SessionPoll::Running { progress }) => {
                     if let Some(progress) = progress {
                         let value = progress.clamp(0.0, 0.99);
                         let updated = self
@@ -647,13 +793,8 @@ impl Service {
                         }
                     }
                 }
-                Ok(ComfyuiPoll::Completed { files }) => {
-                    if files.is_empty() {
-                        return Err(
-                            "upstream ComfyUI job completed without output files".to_string()
-                        );
-                    }
-                    let artifacts = self.save_artifacts(id, &files, &session).await?;
+                Ok(SessionPoll::Completed { artifacts }) => {
+                    let files = self.save_artifacts(id, &artifacts)?;
                     if *cancel.borrow() {
                         let _ = session.cancel().await;
                         return Ok(());
@@ -665,7 +806,7 @@ impl Service {
                             job.status = JobStatus::Completed;
                             job.progress = 1.0;
                             job.finished_at = Some(now);
-                            job.files = artifacts;
+                            job.files = files;
                             true
                         })
                         .map_err(|error| error.to_string())?;
@@ -674,8 +815,12 @@ impl Service {
                     }
                     return Ok(());
                 }
-                Ok(ComfyuiPoll::Failed { message }) => return Err(message),
-                Err(error) => return Err(error.to_string()),
+                Ok(SessionPoll::Failed { message }) => return Err(message),
+                Ok(SessionPoll::Cancelled) => {
+                    let _ = self.jobs.cancel(id);
+                    return Ok(());
+                }
+                Err(message) => return Err(message),
             }
             tokio::select! {
                 _ = sleep(JOB_POLL_INTERVAL) => {}
@@ -689,34 +834,27 @@ impl Service {
         }
     }
 
-    async fn save_artifacts(
+    fn save_artifacts(
         &self,
         id: &str,
-        files: &[ComfyuiFile],
-        session: &ComfyuiJob,
+        artifacts: &[GenerationArtifact],
     ) -> Result<Vec<JobFile>, String> {
-        let mut artifacts = Vec::new();
-        for (position, file) in files.iter().enumerate() {
-            let download = session
-                .download(file)
-                .await
-                .map_err(|error| error.to_string())?;
-            let content_type =
-                normalize_content_type(download.content_type.as_deref(), &file.filename);
-            let sha256 = hex::encode(Sha256::digest(&download.bytes));
+        let mut files = Vec::new();
+        for (position, artifact) in artifacts.iter().enumerate() {
+            let sha256 = hex::encode(Sha256::digest(&artifact.bytes));
             let index = position as u32;
             let path = self.jobs.file_path(id, index);
-            write_atomic(&path, &download.bytes).map_err(|error| error.to_string())?;
-            artifacts.push(JobFile {
+            write_atomic(&path, &artifact.bytes).map_err(|error| error.to_string())?;
+            files.push(JobFile {
                 index,
-                filename: file.filename.clone(),
-                content_type,
-                size: download.bytes.len() as u64,
+                filename: artifact.filename.clone(),
+                content_type: artifact.content_type.clone(),
+                size: artifact.bytes.len() as u64,
                 sha256,
                 url: format!("/v1/jobs/{id}/files/{index}"),
             });
         }
-        Ok(artifacts)
+        Ok(files)
     }
 
     fn fail_job(&self, id: &str, message: String) -> Result<(), AppError> {

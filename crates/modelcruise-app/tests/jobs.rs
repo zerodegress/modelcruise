@@ -169,7 +169,7 @@ async fn job_store_lists_shows_files_prunes_and_recovers() {
 }
 
 #[tokio::test]
-async fn submit_generation_validates_model_task_and_workflow() {
+async fn generation_submissions_validate_model_task_and_body() {
     let temp = tempdir().unwrap();
     let home = temp.path().join("home");
     let service = Service::open(ServiceOptions {
@@ -180,18 +180,18 @@ async fn submit_generation_validates_model_task_and_workflow() {
     let workflow = json!({"1": {"class_type": "Example", "inputs": {}}});
     assert!(matches!(
         service
-            .submit_generation("missing", Task::Chat, json!({"workflow": workflow}))
+            .submit_comfyui_generation("missing", Task::Chat, json!({"workflow": workflow}))
             .await,
         Err(AppError::Invalid(_))
     ));
     assert!(matches!(
         service
-            .submit_generation("Bad", Task::ImageGeneration, json!({"workflow": workflow}))
+            .submit_comfyui_generation("Bad", Task::ImageGeneration, json!({"workflow": workflow}))
             .await,
         Err(AppError::NotFound(_))
     ));
     let error = service
-        .submit_generation(
+        .submit_comfyui_generation(
             "missing-model",
             Task::ImageGeneration,
             json!({"model": "missing-model"}),
@@ -205,7 +205,7 @@ async fn submit_generation_validates_model_task_and_workflow() {
         b"schema = 1\nname = \"chat-model\"\ndescription = \"Chat\"\ntasks = [\"chat\"]\n\n[engine]\nname = \"comfyui\"\n\n[source]\nuri = \"file:///data/models/example.gguf\"\n",
     );
     let error = service
-        .submit_generation(
+        .submit_comfyui_generation(
             "chat-model",
             Task::ImageGeneration,
             json!({"model": "chat-model", "workflow": workflow}),
@@ -219,7 +219,7 @@ async fn submit_generation_validates_model_task_and_workflow() {
         b"schema = 1\nname = \"image-model\"\ndescription = \"Image\"\ntasks = [\"image_generation\", \"video_generation\"]\n\n[engine]\nname = \"comfyui\"\n\n[source]\nuri = \"file:///data/models/example.gguf\"\n",
     );
     let error = service
-        .submit_generation(
+        .submit_comfyui_generation(
             "image-model",
             Task::ImageGeneration,
             json!({"model": "image-model"}),
@@ -228,7 +228,7 @@ async fn submit_generation_validates_model_task_and_workflow() {
         .unwrap_err();
     assert!(error.to_string().contains("workflow"));
     let error = service
-        .submit_generation(
+        .submit_comfyui_generation(
             "image-model",
             Task::ImageGeneration,
             json!({"model": "image-model", "workflow": "not-an-object"}),
@@ -237,7 +237,7 @@ async fn submit_generation_validates_model_task_and_workflow() {
         .unwrap_err();
     assert!(error.to_string().contains("workflow"));
     let error = service
-        .submit_generation(
+        .submit_comfyui_generation(
             "image-model",
             Task::ImageGeneration,
             json!(["not", "an", "object"]),
@@ -246,10 +246,38 @@ async fn submit_generation_validates_model_task_and_workflow() {
         .unwrap_err();
     assert!(error.to_string().contains("JSON object"));
     let error = service
-        .submit_generation(
+        .submit_comfyui_generation(
             "image-model",
             Task::VideoGeneration,
             json!({"model": "image-model", "workflow": workflow}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("is not installed"));
+    assert!(matches!(
+        service
+            .submit_sdcpp_generation(
+                "chat-model",
+                Task::ImageGeneration,
+                json!({"model": "chat-model", "prompt": "a lovely cat"})
+            )
+            .await,
+        Err(AppError::Invalid(_))
+    ));
+    let error = service
+        .submit_sdcpp_generation(
+            "image-model",
+            Task::ImageGeneration,
+            json!(["not", "an", "object"]),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("JSON object"));
+    let error = service
+        .submit_sdcpp_generation(
+            "image-model",
+            Task::VideoGeneration,
+            json!({"model": "image-model", "prompt": "a walking cat"}),
         )
         .await
         .unwrap_err();

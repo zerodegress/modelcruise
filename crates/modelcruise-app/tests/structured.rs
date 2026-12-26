@@ -394,6 +394,15 @@ async fn load_rejects_task_and_protocol_mismatches() {
             "openai-http",
         ),
     );
+    write_engine(
+        &registry,
+        "sdcpp",
+        &engine_with_tasks(
+            "sdcpp",
+            &["chat", "image_generation", "video_generation"],
+            "sdcpp-http",
+        ),
+    );
     let engine_digest_hex = sha256_hex(b"task-engine-package");
     preseed_engine(
         &home,
@@ -491,16 +500,6 @@ async fn load_rejects_task_and_protocol_mismatches() {
 
     write_task_load_model(
         &home,
-        "model-protocol-openai-image",
-        &["image_generation"],
-        "openai-media",
-        &package_digest,
-    );
-    let message = expect_load_conflict(&service, "model-protocol-openai-image").await;
-    assert!(message.contains("protocol `openai-http` does not support task `image_generation`"));
-
-    write_task_load_model(
-        &home,
         "model-protocol-openai-video",
         &["video_generation"],
         "openai-media",
@@ -528,6 +527,16 @@ async fn load_rejects_task_and_protocol_mismatches() {
     );
     let message = expect_load_conflict(&service, "model-protocol-comfy-asr").await;
     assert!(message.contains("protocol `comfyui-http` does not support task `asr`"));
+
+    write_task_load_model(
+        &home,
+        "model-protocol-sdcpp-chat",
+        &["chat"],
+        "sdcpp",
+        &package_digest,
+    );
+    let message = expect_load_conflict(&service, "model-protocol-sdcpp-chat").await;
+    assert!(message.contains("protocol `sdcpp-http` does not support task `chat`"));
 }
 
 #[tokio::test]
@@ -587,6 +596,14 @@ async fn inference_methods_require_model_task() {
         "asr chat-model",
     );
     assert_eq!(message, "model `chat-model` does not support task `asr`");
+    let message = expect_invalid(
+        service.image("chat-model", body.clone()).await,
+        "image chat-model",
+    );
+    assert_eq!(
+        message,
+        "model `chat-model` does not support task `image_generation`"
+    );
     let message = expect_invalid(
         service.chat("audio-model", body.clone()).await,
         "chat audio-model",
