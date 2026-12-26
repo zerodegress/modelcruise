@@ -15,6 +15,8 @@ use mc_core::model::ResourcesConfig;
 use mc_core::model::Task;
 use mc_runtime::ChatResponse;
 use mc_runtime::DriverLoadRequest;
+use mc_runtime::InferenceResponse;
+use mc_runtime::InferenceTask;
 use mc_runtime::LoadRequest;
 use mc_runtime::ProcessInfo;
 use mc_runtime::Runtime;
@@ -31,6 +33,7 @@ use tokio::net::TcpListener;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
+use wiremock::matchers::body_json;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
@@ -1524,4 +1527,362 @@ async fn driver_spawn_failure_cleans_up_engine() {
     let engine_pid = read_pid_file(&engine_pid_file).await;
     assert!(process_gone(engine_pid));
     assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn infer_routes_tasks_to_protocol_endpoints() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let chat_reply = json!({"endpoint": "chat"});
+    let embedding_reply = json!({"endpoint": "embeddings"});
+    let rerank_reply = json!({"endpoint": "rerank"});
+    let chat_body = json!({
+        "model": "router-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": false
+    });
+    let embedding_body = json!({"model": "router-model", "input": ["hello", "world"]});
+    let rerank_body = json!({
+        "model": "router-model",
+        "query": "hello",
+        "documents": ["one", "two"]
+    });
+    for (endpoint, body, reply) in [
+        (
+            "/v1/chat/completions",
+            chat_body.clone(),
+            chat_reply.clone(),
+        ),
+        (
+            "/v1/embeddings",
+            embedding_body.clone(),
+            embedding_reply.clone(),
+        ),
+        ("/v1/rerank", rerank_body.clone(), rerank_reply.clone()),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&server)
+            .await;
+    }
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.tasks = vec![Task::Chat, Task::Embedding, Task::Rerank];
+    let info = runtime
+        .load(load_request(
+            "router-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let cases = [
+        (InferenceTask::Chat, &chat_body, &chat_reply),
+        (InferenceTask::Embedding, &embedding_body, &embedding_reply),
+        (InferenceTask::Rerank, &rerank_body, &rerank_reply),
+    ];
+    for (task, body, reply) in cases {
+        let (response, permit) = runtime
+            .infer("router-model", task, body)
+            .await
+            .unwrap()
+            .into_parts();
+        assert!(permit.is_none());
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.json::<serde_json::Value>().await.unwrap(), *reply);
+    }
+    let (response, permit) = runtime
+        .chat("router-model", &chat_body)
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(permit.is_none());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        chat_reply
+    );
+    let requests = server.received_requests().await.unwrap();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 4);
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|request| request.url.path() == "/v1/chat/completions")
+            .count(),
+        2
+    );
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|request| request.url.path() == "/v1/embeddings")
+            .count(),
+        1
+    );
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|request| request.url.path() == "/v1/rerank")
+            .count(),
+        1
+    );
+    for request in posts
+        .iter()
+        .filter(|request| request.url.path() == "/v1/chat/completions")
+    {
+        let forwarded: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(forwarded, chat_body);
+    }
+    for (endpoint, expected) in [
+        ("/v1/embeddings", embedding_body.clone()),
+        ("/v1/rerank", rerank_body.clone()),
+    ] {
+        let request = posts
+            .iter()
+            .find(|request| request.url.path() == endpoint)
+            .expect("endpoint request");
+        let forwarded: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(forwarded, expected);
+    }
+    runtime.unload("router-model").await.unwrap();
+    assert!(process_gone(info.pid));
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn decision_infer_targets_systemone_endpoint() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let decision_body = json!({
+        "state": {"text": "example state"},
+        "questions": [{"id": "q1", "text": "example question"}]
+    });
+    let decision_reply = json!({"answers": [{"id": "q1", "noul": [0.1, 0.9]}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .and(body_json(decision_body.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(decision_reply.clone()))
+        .mount(&server)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.tasks = vec![Task::Decision];
+    definition.protocol = Protocol::SystemoneHttp;
+    let info = runtime
+        .load(load_request(
+            "decision-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let (response, permit) = runtime
+        .infer("decision-model", InferenceTask::Decision, &decision_body)
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(permit.is_none());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        decision_reply
+    );
+    for (task, name) in [
+        (InferenceTask::Chat, "chat"),
+        (InferenceTask::Embedding, "embedding"),
+    ] {
+        let error = runtime
+            .infer("decision-model", task, &decision_body)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("task `{name}` is not supported for model `decision-model`")
+        );
+        match error {
+            RuntimeError::TaskUnsupported { model, task } => {
+                assert_eq!(model, "decision-model");
+                assert_eq!(task, name);
+            }
+            other => panic!("expected TaskUnsupported error, got {other:?}"),
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].url.path(), "/v1/systemone");
+    runtime.unload("decision-model").await.unwrap();
+    assert!(process_gone(info.pid));
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn infer_rejects_unsupported_task_or_protocol() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let port = server.address().port();
+    let mut chat_only = dummy_engine(Some("/health"), 5, 1);
+    chat_only.tasks = vec![Task::Chat];
+    let chat_only_info = runtime
+        .load(load_request(
+            "chat-only-model",
+            chat_only,
+            Some(port),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let mut systemone_mixed = dummy_engine(Some("/health"), 5, 1);
+    systemone_mixed.tasks = vec![Task::Decision, Task::Chat];
+    systemone_mixed.protocol = Protocol::SystemoneHttp;
+    let systemone_info = runtime
+        .load(load_request(
+            "systemone-mixed-model",
+            systemone_mixed,
+            Some(port),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let mut comfyui = dummy_engine(Some("/health"), 5, 1);
+    comfyui.tasks = vec![Task::Chat];
+    comfyui.protocol = Protocol::ComfyuiHttp;
+    let comfyui_info = runtime
+        .load(load_request("comfyui-model", comfyui, Some(port), &temp))
+        .await
+        .unwrap();
+    let body = json!({"model": "chat-only-model", "messages": []});
+    let cases = [
+        ("chat-only-model", InferenceTask::Embedding, "embedding"),
+        ("chat-only-model", InferenceTask::Rerank, "rerank"),
+        ("systemone-mixed-model", InferenceTask::Chat, "chat"),
+        ("comfyui-model", InferenceTask::Chat, "chat"),
+    ];
+    for (model, task, name) in cases {
+        let error = runtime.infer(model, task, &body).await.err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("task `{name}` is not supported for model `{model}`")
+        );
+        match error {
+            RuntimeError::TaskUnsupported {
+                model: error_model,
+                task: error_task,
+            } => {
+                assert_eq!(error_model, model);
+                assert_eq!(error_task, name);
+            }
+            other => panic!("expected TaskUnsupported error, got {other:?}"),
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.method.as_str() == "POST")
+    );
+    runtime.unload("chat-only-model").await.unwrap();
+    runtime.unload("systemone-mixed-model").await.unwrap();
+    runtime.unload("comfyui-model").await.unwrap();
+    assert!(process_gone(chat_only_info.pid));
+    assert!(process_gone(systemone_info.pid));
+    assert!(process_gone(comfyui_info.pid));
+}
+
+#[tokio::test]
+async fn max_in_flight_is_shared_across_inference_tasks() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let chat_body = json!({"model": "shared-model", "messages": []});
+    let embedding_body = json!({"model": "shared-model", "input": "hello"});
+    let chat_reply = json!({"endpoint": "chat"});
+    let embedding_reply = json!({"endpoint": "embeddings"});
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_json(chat_body.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_reply.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .and(body_json(embedding_body.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(embedding_reply.clone()))
+        .mount(&server)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.tasks = vec![Task::Chat, Task::Embedding];
+    definition.lifecycle.max_in_flight = Some(1);
+    let info = runtime
+        .load(load_request(
+            "shared-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let first: InferenceResponse = runtime
+        .infer("shared-model", InferenceTask::Embedding, &embedding_body)
+        .await
+        .unwrap();
+    let busy = runtime
+        .infer("shared-model", InferenceTask::Chat, &chat_body)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        busy.to_string(),
+        "engine for model `shared-model` is busy (max_in_flight reached)"
+    );
+    match busy {
+        RuntimeError::Busy { model } => assert_eq!(model, "shared-model"),
+        other => panic!("expected Busy error, got {other:?}"),
+    }
+    let (response, permit) = first.into_parts();
+    assert!(permit.is_some());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        embedding_reply
+    );
+    drop(permit);
+    let second: InferenceResponse = runtime
+        .infer("shared-model", InferenceTask::Chat, &chat_body)
+        .await
+        .unwrap();
+    let (response, permit) = second.into_parts();
+    assert!(permit.is_some());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        chat_reply
+    );
+    drop(permit);
+    let third: InferenceResponse = runtime
+        .infer("shared-model", InferenceTask::Embedding, &embedding_body)
+        .await
+        .unwrap();
+    let (response, permit) = third.into_parts();
+    assert!(permit.is_some());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    drop(permit);
+    runtime.unload("shared-model").await.unwrap();
+    assert!(process_gone(info.pid));
 }

@@ -9,6 +9,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mc_core::engine::EngineDefinition;
+use mc_core::engine::Protocol;
+use mc_core::model::Task;
 use mc_engines::CommandInput;
 use mc_engines::CommandSpec;
 use mc_engines::DriverCommandInput;
@@ -79,12 +81,42 @@ pub struct ProcessInfo {
     pub driver: Option<DriverProcessInfo>,
 }
 
-pub struct ChatResponse {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InferenceTask {
+    Chat,
+    Embedding,
+    Rerank,
+    Decision,
+}
+
+impl InferenceTask {
+    fn core_task(self) -> Task {
+        match self {
+            Self::Chat => Task::Chat,
+            Self::Embedding => Task::Embedding,
+            Self::Rerank => Task::Rerank,
+            Self::Decision => Task::Decision,
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embedding => "embedding",
+            Self::Rerank => "rerank",
+            Self::Decision => "decision",
+        }
+    }
+}
+
+pub struct InferenceResponse {
     response: reqwest::Response,
     permit: Option<OwnedSemaphorePermit>,
 }
 
-impl ChatResponse {
+pub type ChatResponse = InferenceResponse;
+
+impl InferenceResponse {
     pub fn into_parts(self) -> (reqwest::Response, Option<OwnedSemaphorePermit>) {
         (self.response, self.permit)
     }
@@ -108,6 +140,8 @@ pub enum RuntimeError {
     Io { message: String },
     #[error("engine for model `{model}` is busy (max_in_flight reached)")]
     Busy { model: String },
+    #[error("task `{task}` is not supported for model `{model}`")]
+    TaskUnsupported { model: String, task: String },
 }
 
 struct ManagedProcess {
@@ -126,6 +160,8 @@ struct LoadedEntry {
     driver: Option<DriverProcess>,
     engine_port: u16,
     semaphore: Option<Arc<Semaphore>>,
+    protocol: Protocol,
+    tasks: Vec<Task>,
 }
 
 #[derive(Default)]
@@ -380,6 +416,8 @@ impl Runtime {
             driver: driver_process,
             engine_port,
             semaphore,
+            protocol: engine.protocol,
+            tasks: engine.tasks.clone(),
         };
         let info = entry_info(&model, &entry);
         state.processes.insert(model, entry);
@@ -455,7 +493,16 @@ impl Runtime {
         model: &str,
         body: &serde_json::Value,
     ) -> Result<ChatResponse, RuntimeError> {
-        let (service_port, permit) = {
+        self.infer(model, InferenceTask::Chat, body).await
+    }
+
+    pub async fn infer(
+        &self,
+        model: &str,
+        task: InferenceTask,
+        body: &serde_json::Value,
+    ) -> Result<InferenceResponse, RuntimeError> {
+        let (service_port, endpoint, permit) = {
             let mut state = self.state.lock().await;
             let Some(existing) = state.processes.get_mut(model) else {
                 return Err(RuntimeError::NotLoaded {
@@ -478,6 +525,12 @@ impl Runtime {
                     model: model.to_string(),
                 });
             };
+            let Some(endpoint) = entry_endpoint(entry, task) else {
+                return Err(RuntimeError::TaskUnsupported {
+                    model: model.to_string(),
+                    task: task.as_str().to_string(),
+                });
+            };
             let service_port = entry_service_port(entry);
             let permit = match &entry.semaphore {
                 Some(semaphore) => match semaphore.clone().try_acquire_owned() {
@@ -490,7 +543,7 @@ impl Runtime {
                 },
                 None => None,
             };
-            (service_port, permit)
+            (service_port, endpoint, permit)
         };
         if !body.is_object() {
             return Err(RuntimeError::Upstream {
@@ -520,7 +573,7 @@ impl Runtime {
         }
         let response = self
             .client
-            .post(chat_url(service_port))
+            .post(inference_url(service_port, endpoint))
             .json(body)
             .send()
             .await
@@ -528,7 +581,7 @@ impl Runtime {
                 model: model.to_string(),
                 message: error.to_string(),
             })?;
-        Ok(ChatResponse { response, permit })
+        Ok(InferenceResponse { response, permit })
     }
 }
 
@@ -808,15 +861,38 @@ async fn stop_entry(entry: LoadedEntry) {
     stop_process(engine).await;
 }
 
-fn chat_url(port: u16) -> String {
-    format!("http://{HOST}:{port}/v1/chat/completions")
+fn resolve_endpoint(protocol: Protocol, task: Task) -> Option<&'static str> {
+    match (protocol, task) {
+        (Protocol::OpenaiHttp, Task::Chat) => Some("/v1/chat/completions"),
+        (Protocol::OpenaiHttp, Task::Embedding) => Some("/v1/embeddings"),
+        (Protocol::OpenaiHttp, Task::Rerank) => Some("/v1/rerank"),
+        (Protocol::SystemoneHttp, Task::Decision) => Some("/v1/systemone"),
+        _ => None,
+    }
+}
+
+fn entry_endpoint(entry: &LoadedEntry, task: InferenceTask) -> Option<&'static str> {
+    let core_task = task.core_task();
+    if !entry.tasks.contains(&core_task) || !entry.protocol.supports(core_task) {
+        return None;
+    }
+    resolve_endpoint(entry.protocol, core_task)
+}
+
+fn inference_url(port: u16, path: &str) -> String {
+    format!("http://{HOST}:{port}{path}")
 }
 
 #[cfg(test)]
 mod tests {
+    use mc_core::engine::Protocol;
+    use mc_core::model::Task;
+
+    use super::InferenceTask;
     use super::RuntimeError;
-    use super::chat_url;
+    use super::inference_url;
     use super::probe_url;
+    use super::resolve_endpoint;
     use super::resolve_ports;
     use super::select_port;
 
@@ -830,8 +906,69 @@ mod tests {
     }
 
     #[test]
-    fn chat_url_targets_chat_completions() {
-        assert_eq!(chat_url(8080), "http://127.0.0.1:8080/v1/chat/completions");
+    fn inference_url_targets_endpoint_paths() {
+        assert_eq!(
+            inference_url(8080, "/v1/chat/completions"),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            inference_url(8080, "/v1/embeddings"),
+            "http://127.0.0.1:8080/v1/embeddings"
+        );
+        assert_eq!(
+            inference_url(8080, "/v1/rerank"),
+            "http://127.0.0.1:8080/v1/rerank"
+        );
+        assert_eq!(
+            inference_url(8080, "/v1/systemone"),
+            "http://127.0.0.1:8080/v1/systemone"
+        );
+    }
+
+    #[test]
+    fn resolve_endpoint_maps_protocol_task_pairs() {
+        assert_eq!(
+            resolve_endpoint(Protocol::OpenaiHttp, Task::Chat),
+            Some("/v1/chat/completions")
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::OpenaiHttp, Task::Embedding),
+            Some("/v1/embeddings")
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::OpenaiHttp, Task::Rerank),
+            Some("/v1/rerank")
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::SystemoneHttp, Task::Decision),
+            Some("/v1/systemone")
+        );
+        assert_eq!(resolve_endpoint(Protocol::OpenaiHttp, Task::Decision), None);
+        assert_eq!(resolve_endpoint(Protocol::SystemoneHttp, Task::Chat), None);
+        assert_eq!(
+            resolve_endpoint(Protocol::SystemoneHttp, Task::Embedding),
+            None
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::SystemoneHttp, Task::Rerank),
+            None
+        );
+        assert_eq!(resolve_endpoint(Protocol::ComfyuiHttp, Task::Chat), None);
+        assert_eq!(resolve_endpoint(Protocol::Cli, Task::Chat), None);
+    }
+
+    #[test]
+    fn inference_task_maps_core_task_and_names() {
+        let cases = [
+            (InferenceTask::Chat, Task::Chat, "chat"),
+            (InferenceTask::Embedding, Task::Embedding, "embedding"),
+            (InferenceTask::Rerank, Task::Rerank, "rerank"),
+            (InferenceTask::Decision, Task::Decision, "decision"),
+        ];
+        for (task, core, name) in cases {
+            assert_eq!(task.core_task(), core);
+            assert_eq!(task.as_str(), name);
+        }
     }
 
     #[test]
