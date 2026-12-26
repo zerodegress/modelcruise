@@ -4,7 +4,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -29,6 +32,8 @@ use tokio::process::Child;
 use tokio::sync::Mutex;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio::time::sleep;
 use tokio::time::timeout;
@@ -38,6 +43,7 @@ const DEFAULT_READY_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 10;
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const IDLE_REAP_INTERVAL: Duration = Duration::from_millis(500);
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -109,16 +115,78 @@ impl InferenceTask {
     }
 }
 
+struct ActivityTracker {
+    active: AtomicUsize,
+    last_activity: StdMutex<Instant>,
+}
+
+impl ActivityTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            last_activity: StdMutex::new(now),
+        }
+    }
+
+    fn enter(self: Arc<Self>) -> ActivityGuard {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        self.touch();
+        ActivityGuard { tracker: self }
+    }
+
+    fn touch(&self) {
+        let mut last_activity = self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *last_activity = Instant::now();
+    }
+
+    fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn elapsed_since_activity(&self) -> Duration {
+        let last_activity = self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        last_activity.elapsed()
+    }
+}
+
+struct ActivityGuard {
+    tracker: Arc<ActivityTracker>,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.tracker.touch();
+        self.tracker.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub struct InferenceGuard {
+    permit: Option<OwnedSemaphorePermit>,
+    _activity: ActivityGuard,
+}
+
+impl InferenceGuard {
+    pub fn holds_permit(&self) -> bool {
+        self.permit.is_some()
+    }
+}
+
 pub struct InferenceResponse {
     response: reqwest::Response,
-    permit: Option<OwnedSemaphorePermit>,
+    guard: InferenceGuard,
 }
 
 pub type ChatResponse = InferenceResponse;
 
 impl InferenceResponse {
-    pub fn into_parts(self) -> (reqwest::Response, Option<OwnedSemaphorePermit>) {
-        (self.response, self.permit)
+    pub fn into_parts(self) -> (reqwest::Response, InferenceGuard) {
+        (self.response, self.guard)
     }
 }
 
@@ -162,6 +230,20 @@ struct LoadedEntry {
     semaphore: Option<Arc<Semaphore>>,
     protocol: Protocol,
     tasks: Vec<Task>,
+    idle_timeout: Option<Duration>,
+    activity: Arc<ActivityTracker>,
+}
+
+impl LoadedEntry {
+    fn idle_expired(&self) -> bool {
+        let Some(timeout) = self.idle_timeout else {
+            return false;
+        };
+        if self.activity.active() != 0 {
+            return false;
+        }
+        self.activity.elapsed_since_activity() >= timeout
+    }
 }
 
 #[derive(Default)]
@@ -169,9 +251,15 @@ struct RuntimeState {
     processes: BTreeMap<String, LoadedEntry>,
 }
 
+struct ReaperHandle {
+    stop: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
 pub struct Runtime {
-    state: Mutex<RuntimeState>,
+    state: Arc<Mutex<RuntimeState>>,
     client: Client,
+    reaper: StdMutex<Option<ReaperHandle>>,
 }
 
 impl Runtime {
@@ -183,9 +271,34 @@ impl Runtime {
                 message: format!("failed to build HTTP client: {error}"),
             })?;
         Ok(Self {
-            state: Mutex::new(RuntimeState::default()),
+            state: Arc::new(Mutex::new(RuntimeState::default())),
             client,
+            reaper: StdMutex::new(None),
         })
+    }
+
+    fn ensure_reaper(&self) {
+        let mut slot = self
+            .reaper
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|reaper| !reaper.handle.is_finished())
+        {
+            return;
+        }
+        let (stop, stop_rx) = watch::channel(false);
+        let weak = Arc::downgrade(&self.state);
+        let handle = tokio::spawn(reaper_loop(weak, stop_rx));
+        *slot = Some(ReaperHandle { stop, handle });
+    }
+
+    fn take_reaper(&self) -> Option<ReaperHandle> {
+        self.reaper
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     pub async fn load(&self, request: LoadRequest) -> Result<ProcessInfo, RuntimeError> {
@@ -407,6 +520,9 @@ impl Runtime {
             .lifecycle
             .max_in_flight
             .map(|limit| Arc::new(Semaphore::new(limit as usize)));
+        let idle_timeout = effective_idle_timeout(engine.lifecycle.idle_timeout_secs);
+        let idle_enabled = idle_timeout.is_some();
+        let activity = Arc::new(ActivityTracker::new(Instant::now()));
         let entry = LoadedEntry {
             engine: ManagedProcess {
                 child: engine_child,
@@ -418,9 +534,15 @@ impl Runtime {
             semaphore,
             protocol: engine.protocol,
             tasks: engine.tasks.clone(),
+            idle_timeout,
+            activity,
         };
         let info = entry_info(&model, &entry);
         state.processes.insert(model, entry);
+        drop(state);
+        if idle_enabled {
+            self.ensure_reaper();
+        }
         Ok(info)
     }
 
@@ -478,6 +600,11 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
+        if let Some(reaper) = self.take_reaper() {
+            let ReaperHandle { stop, handle } = reaper;
+            let _ = stop.send(true);
+            let _ = handle.await;
+        }
         let entries: Vec<LoadedEntry> = {
             let mut state = self.state.lock().await;
             let entries = std::mem::take(&mut state.processes);
@@ -502,7 +629,7 @@ impl Runtime {
         task: InferenceTask,
         body: &serde_json::Value,
     ) -> Result<InferenceResponse, RuntimeError> {
-        let (service_port, endpoint, permit) = {
+        let (service_port, endpoint, permit, activity_guard) = {
             let mut state = self.state.lock().await;
             let Some(existing) = state.processes.get_mut(model) else {
                 return Err(RuntimeError::NotLoaded {
@@ -543,7 +670,8 @@ impl Runtime {
                 },
                 None => None,
             };
-            (service_port, endpoint, permit)
+            let activity_guard = entry.activity.clone().enter();
+            (service_port, endpoint, permit, activity_guard)
         };
         if !body.is_object() {
             return Err(RuntimeError::Upstream {
@@ -581,7 +709,22 @@ impl Runtime {
                 model: model.to_string(),
                 message: error.to_string(),
             })?;
-        Ok(InferenceResponse { response, permit })
+        Ok(InferenceResponse {
+            response,
+            guard: InferenceGuard {
+                permit,
+                _activity: activity_guard,
+            },
+        })
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(reaper) = self.take_reaper() {
+            let _ = reaper.stop.send(true);
+            reaper.handle.abort();
+        }
     }
 }
 
@@ -861,6 +1004,50 @@ async fn stop_entry(entry: LoadedEntry) {
     stop_process(engine).await;
 }
 
+async fn reaper_loop(weak: Weak<Mutex<RuntimeState>>, mut stop: watch::Receiver<bool>) {
+    loop {
+        let (woke, closed) = tokio::select! {
+            _ = sleep(IDLE_REAP_INTERVAL) => (false, false),
+            result = stop.changed() => (result.is_ok(), result.is_err()),
+        };
+        if closed || woke && *stop.borrow() {
+            return;
+        }
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let expired: Vec<(String, LoadedEntry)> = {
+            let mut guard = state.lock().await;
+            let models: Vec<String> = guard.processes.keys().cloned().collect();
+            let mut expired = Vec::new();
+            for model in models {
+                let remove = match guard.processes.get(&model) {
+                    Some(entry) => entry.idle_expired(),
+                    None => false,
+                };
+                if remove && let Some(entry) = guard.processes.remove(&model) {
+                    expired.push((model, entry));
+                }
+            }
+            expired
+        };
+        for (model, entry) in expired {
+            tracing::info!(model = %model, "unloaded idle model");
+            stop_entry(entry).await;
+        }
+        if stop.has_changed().is_err() || *stop.borrow() {
+            return;
+        }
+    }
+}
+
+fn effective_idle_timeout(seconds: Option<u64>) -> Option<Duration> {
+    match seconds {
+        Some(0) | None => None,
+        Some(seconds) => Some(Duration::from_secs(seconds)),
+    }
+}
+
 fn resolve_endpoint(protocol: Protocol, task: Task) -> Option<&'static str> {
     match (protocol, task) {
         (Protocol::OpenaiHttp, Task::Chat) => Some("/v1/chat/completions"),
@@ -885,11 +1072,19 @@ fn inference_url(port: u16, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use mc_core::engine::Protocol;
     use mc_core::model::Task;
+    use tokio::time::Instant;
 
+    use super::ActivityTracker;
+    use super::InferenceGuard;
+    use super::InferenceResponse;
     use super::InferenceTask;
     use super::RuntimeError;
+    use super::effective_idle_timeout;
     use super::inference_url;
     use super::probe_url;
     use super::resolve_endpoint;
@@ -1025,5 +1220,37 @@ mod tests {
         let (service, engine) = resolve_ports("model", true, None, None).unwrap();
         assert!(service > 0 && engine > 0);
         assert_ne!(service, engine);
+    }
+
+    #[test]
+    fn effective_idle_timeout_treats_none_and_zero_as_disabled() {
+        assert_eq!(effective_idle_timeout(None), None);
+        assert_eq!(effective_idle_timeout(Some(0)), None);
+        assert_eq!(
+            effective_idle_timeout(Some(1)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            effective_idle_timeout(Some(30)),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn activity_tracker_tracks_active_requests_and_refreshes_on_drop() {
+        let tracker = Arc::new(ActivityTracker::new(Instant::now()));
+        assert_eq!(tracker.active(), 0);
+        let guard = tracker.clone().enter();
+        assert_eq!(tracker.active(), 1);
+        drop(guard);
+        assert_eq!(tracker.active(), 0);
+        assert!(tracker.elapsed_since_activity() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn inference_guard_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<InferenceGuard>();
+        assert_send::<InferenceResponse>();
     }
 }

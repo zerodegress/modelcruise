@@ -64,6 +64,7 @@ fn fixture_engine(
             ready_timeout_secs: Some(ready_timeout_secs),
             shutdown_grace_secs: Some(shutdown_grace_secs),
             max_in_flight: None,
+            idle_timeout_secs: None,
         },
         resources: ResourcesConfig::default(),
         template: None,
@@ -178,7 +179,7 @@ async fn wait_for_log(logs_dir: &Path, model: &str, predicate: impl Fn(&str) -> 
 }
 
 async fn wait_for_model_count(runtime: &Runtime, expected: usize) -> Vec<ProcessInfo> {
-    for _ in 0..100 {
+    for _ in 0..250 {
         let models = runtime.list().await;
         if models.len() == expected {
             return models;
@@ -186,6 +187,16 @@ async fn wait_for_model_count(runtime: &Runtime, expected: usize) -> Vec<Process
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     runtime.list().await
+}
+
+async fn wait_for_process_gone(pid: u32) -> bool {
+    for _ in 0..250 {
+        if process_gone(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
 }
 
 async fn read_pid_file(path: &Path) -> u32 {
@@ -772,12 +783,12 @@ async fn chat_forwards_json_request_and_returns_response() {
         "messages": [{"role": "user", "content": "hello"}],
         "stream": false
     });
-    let (response, permit) = runtime
+    let (response, guard) = runtime
         .chat("example-model", &body)
         .await
         .unwrap()
         .into_parts();
-    assert!(permit.is_none());
+    assert!(!guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let content_type = response
         .headers()
@@ -841,12 +852,12 @@ async fn chat_forwards_sse_response_stream() {
         "messages": [{"role": "user", "content": "hello"}],
         "stream": true
     });
-    let (response, permit) = runtime
+    let (response, guard) = runtime
         .chat("example-model", &body)
         .await
         .unwrap()
         .into_parts();
-    assert!(permit.is_none());
+    assert!(!guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let content_type = response
         .headers()
@@ -934,7 +945,7 @@ async fn chat_preserves_non_success_upstream_response() {
         ))
         .await
         .unwrap();
-    let (response, permit) = runtime
+    let (response, guard) = runtime
         .chat(
             "example-model",
             &json!({"model": "example-model", "messages": []}),
@@ -942,7 +953,7 @@ async fn chat_preserves_non_success_upstream_response() {
         .await
         .unwrap()
         .into_parts();
-    assert!(permit.is_none());
+    assert!(!guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     let echoed = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(echoed, json!({"error": "engine overloaded"}));
@@ -1086,12 +1097,12 @@ async fn driver_load_starts_engine_and_driver_on_separate_ports() {
     mount_chat_json(&driver_server, driver_reply.clone()).await;
     mount_chat_json(&engine_server, json!({"from": "engine"})).await;
     let body = json!({"model": "driver-model", "messages": []});
-    let (response, permit) = runtime
+    let (response, guard) = runtime
         .chat("driver-model", &body)
         .await
         .unwrap()
         .into_parts();
-    assert!(permit.is_none());
+    assert!(!guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let echoed = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(echoed, driver_reply);
@@ -1477,17 +1488,17 @@ async fn max_in_flight_limits_concurrent_chats() {
         RuntimeError::Busy { model } => assert_eq!(model, "limited-model"),
         other => panic!("expected Busy error, got {other:?}"),
     }
-    let (response, permit) = first.into_parts();
-    assert!(permit.is_some());
+    let (response, guard) = first.into_parts();
+    assert!(guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let echoed = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(echoed, completion);
-    drop(permit);
+    drop(guard);
     let third = runtime.chat("limited-model", &body).await.unwrap();
-    let (third_response, third_permit) = third.into_parts();
-    assert!(third_permit.is_some());
+    let (third_response, third_guard) = third.into_parts();
+    assert!(third_guard.holds_permit());
     assert_eq!(third_response.status(), reqwest::StatusCode::OK);
-    drop(third_permit);
+    drop(third_guard);
     runtime.unload("limited-model").await.unwrap();
     assert!(process_gone(info.pid));
 }
@@ -1586,21 +1597,21 @@ async fn infer_routes_tasks_to_protocol_endpoints() {
         (InferenceTask::Rerank, &rerank_body, &rerank_reply),
     ];
     for (task, body, reply) in cases {
-        let (response, permit) = runtime
+        let (response, guard) = runtime
             .infer("router-model", task, body)
             .await
             .unwrap()
             .into_parts();
-        assert!(permit.is_none());
+        assert!(!guard.holds_permit());
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(response.json::<serde_json::Value>().await.unwrap(), *reply);
     }
-    let (response, permit) = runtime
+    let (response, guard) = runtime
         .chat("router-model", &chat_body)
         .await
         .unwrap()
         .into_parts();
-    assert!(permit.is_none());
+    assert!(!guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert_eq!(
         response.json::<serde_json::Value>().await.unwrap(),
@@ -1685,12 +1696,12 @@ async fn decision_infer_targets_systemone_endpoint() {
         ))
         .await
         .unwrap();
-    let (response, permit) = runtime
+    let (response, guard) = runtime
         .infer("decision-model", InferenceTask::Decision, &decision_body)
         .await
         .unwrap()
         .into_parts();
-    assert!(permit.is_none());
+    assert!(!guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert_eq!(
         response.json::<serde_json::Value>().await.unwrap(),
@@ -1855,34 +1866,251 @@ async fn max_in_flight_is_shared_across_inference_tasks() {
         RuntimeError::Busy { model } => assert_eq!(model, "shared-model"),
         other => panic!("expected Busy error, got {other:?}"),
     }
-    let (response, permit) = first.into_parts();
-    assert!(permit.is_some());
+    let (response, guard) = first.into_parts();
+    assert!(guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert_eq!(
         response.json::<serde_json::Value>().await.unwrap(),
         embedding_reply
     );
-    drop(permit);
+    drop(guard);
     let second: InferenceResponse = runtime
         .infer("shared-model", InferenceTask::Chat, &chat_body)
         .await
         .unwrap();
-    let (response, permit) = second.into_parts();
-    assert!(permit.is_some());
+    let (response, guard) = second.into_parts();
+    assert!(guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert_eq!(
         response.json::<serde_json::Value>().await.unwrap(),
         chat_reply
     );
-    drop(permit);
+    drop(guard);
     let third: InferenceResponse = runtime
         .infer("shared-model", InferenceTask::Embedding, &embedding_body)
         .await
         .unwrap();
-    let (response, permit) = third.into_parts();
-    assert!(permit.is_some());
+    let (response, guard) = third.into_parts();
+    assert!(guard.holds_permit());
     assert_eq!(response.status(), reqwest::StatusCode::OK);
-    drop(permit);
+    drop(guard);
     runtime.unload("shared-model").await.unwrap();
     assert!(process_gone(info.pid));
+}
+
+#[tokio::test]
+async fn idle_timeout_unloads_idle_model_and_allows_reload() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.lifecycle.idle_timeout_secs = Some(1);
+    let request = load_request(
+        "idle-model",
+        definition,
+        Some(server.address().port()),
+        &temp,
+    );
+    let info = runtime.load(request.clone()).await.unwrap();
+    assert_eq!(runtime.list().await.len(), 1);
+    assert!(wait_for_model_count(&runtime, 0).await.is_empty());
+    assert!(wait_for_process_gone(info.pid).await);
+    let result = runtime
+        .infer("idle-model", InferenceTask::Chat, &json!({}))
+        .await;
+    assert_eq!(not_loaded_model(result), "idle-model");
+    let reloaded = runtime.load(request).await.unwrap();
+    assert_eq!(reloaded.model, "idle-model");
+    assert_eq!(reloaded.port, server.address().port());
+    assert!(!process_gone(reloaded.pid));
+    assert_eq!(runtime.list().await, vec![reloaded.clone()]);
+    runtime.unload("idle-model").await.unwrap();
+    assert!(wait_for_process_gone(reloaded.pid).await);
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn held_inference_guard_and_response_prevent_idle_unload() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    mount_chat_json(
+        &server,
+        json!({"choices": [{"message": {"content": "hi"}}]}),
+    )
+    .await;
+    let chat_body = json!({"model": "active-model", "messages": []});
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.lifecycle.idle_timeout_secs = Some(1);
+    let info = runtime
+        .load(load_request(
+            "active-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let (response, guard) = runtime
+        .infer("active-model", InferenceTask::Chat, &chat_body)
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(!guard.holds_permit());
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    let models = runtime.list().await;
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].model, "active-model");
+    assert_eq!(models[0].pid, info.pid);
+    assert!(!process_gone(info.pid));
+    drop(response);
+    drop(guard);
+    assert!(wait_for_model_count(&runtime, 0).await.is_empty());
+    assert!(wait_for_process_gone(info.pid).await);
+}
+
+#[tokio::test]
+async fn dropping_inference_response_releases_activity_guard() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    mount_chat_json(&server, json!({"choices": []})).await;
+    let chat_body = json!({"model": "drop-model", "messages": []});
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.lifecycle.idle_timeout_secs = Some(1);
+    let info = runtime
+        .load(load_request(
+            "drop-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let response = runtime
+        .infer("drop-model", InferenceTask::Chat, &chat_body)
+        .await
+        .unwrap();
+    drop(response);
+    assert!(wait_for_model_count(&runtime, 0).await.is_empty());
+    assert!(wait_for_process_gone(info.pid).await);
+}
+
+#[tokio::test]
+async fn idle_timeout_disabled_keeps_models_loaded() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let port = server.address().port();
+    let default_definition = dummy_engine(Some("/health"), 5, 1);
+    let default_info = runtime
+        .load(load_request(
+            "disabled-model",
+            default_definition,
+            Some(port),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let mut zero_definition = dummy_engine(Some("/health"), 5, 1);
+    zero_definition.lifecycle.idle_timeout_secs = Some(0);
+    let zero_info = runtime
+        .load(load_request(
+            "zero-model",
+            zero_definition,
+            Some(port),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let models = runtime.list().await;
+    assert_eq!(models.len(), 2);
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["disabled-model", "zero-model"]
+    );
+    assert!(!process_gone(default_info.pid));
+    assert!(!process_gone(zero_info.pid));
+    runtime.unload("disabled-model").await.unwrap();
+    runtime.unload("zero-model").await.unwrap();
+    assert!(wait_for_process_gone(default_info.pid).await);
+    assert!(wait_for_process_gone(zero_info.pid).await);
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn idle_reaper_restarts_after_shutdown() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.lifecycle.idle_timeout_secs = Some(1);
+    let request = load_request(
+        "restart-model",
+        definition,
+        Some(server.address().port()),
+        &temp,
+    );
+    let first = runtime.load(request.clone()).await.unwrap();
+    runtime.shutdown().await;
+    assert!(process_gone(first.pid));
+    assert!(runtime.list().await.is_empty());
+    let second = runtime.load(request).await.unwrap();
+    assert_ne!(second.pid, first.pid);
+    assert!(wait_for_model_count(&runtime, 0).await.is_empty());
+    assert!(wait_for_process_gone(second.pid).await);
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_reaper_to_finish_stopping_idle_model() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let engine_pid_file = temp.path().join("engine.pid");
+    let child_pid_file = temp.path().join("child.pid");
+    let script = format!(
+        "trap '' TERM; echo $$ > '{}'; sh -c 'trap \"\" TERM; echo $$ > \"{}\"; exec sleep 30' & exec sleep 30",
+        engine_pid_file.display(),
+        child_pid_file.display()
+    );
+    let mut definition = fixture_engine(&["/bin/sh", "-c", script.as_str()], Some("/health"), 5, 1);
+    definition.lifecycle.idle_timeout_secs = Some(1);
+    let info = runtime
+        .load(load_request(
+            "shutdown-race-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let engine_pid = read_pid_file(&engine_pid_file).await;
+    let child_pid = read_pid_file(&child_pid_file).await;
+    assert_eq!(engine_pid, info.pid);
+    assert_ne!(child_pid, engine_pid);
+    assert!(!process_gone(engine_pid));
+    assert!(!process_gone(child_pid));
+    assert!(wait_for_model_count(&runtime, 0).await.is_empty());
+    assert!(!process_gone(engine_pid));
+    assert!(!process_gone(child_pid));
+    let started = Instant::now();
+    runtime.shutdown().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(400),
+        "shutdown returned before reaper finished graceful stop: {elapsed:?}"
+    );
+    assert!(wait_for_process_gone(engine_pid).await);
+    assert!(wait_for_process_gone(child_pid).await);
+    assert!(runtime.list().await.is_empty());
 }

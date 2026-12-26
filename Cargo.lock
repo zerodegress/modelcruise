@@ -1051,6 +1051,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tracing",
  "wiremock",
 ]
 
