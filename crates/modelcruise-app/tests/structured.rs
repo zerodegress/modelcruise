@@ -381,8 +381,17 @@ async fn load_rejects_task_and_protocol_mismatches() {
         "comfy",
         &engine_with_tasks(
             "comfy",
-            &["chat", "image_generation", "tts", "asr"],
+            &["chat", "image_generation", "video_generation", "tts", "asr"],
             "comfyui-http",
+        ),
+    );
+    write_engine(
+        &registry,
+        "openai-media",
+        &engine_with_tasks(
+            "openai-media",
+            &["image_generation", "video_generation"],
+            "openai-http",
         ),
     );
     let engine_digest_hex = sha256_hex(b"task-engine-package");
@@ -482,13 +491,23 @@ async fn load_rejects_task_and_protocol_mismatches() {
 
     write_task_load_model(
         &home,
-        "model-protocol-comfy-image",
+        "model-protocol-openai-image",
         &["image_generation"],
-        "comfy",
+        "openai-media",
         &package_digest,
     );
-    let message = expect_load_conflict(&service, "model-protocol-comfy-image").await;
-    assert!(message.contains("protocol `comfyui-http` does not support task `image_generation`"));
+    let message = expect_load_conflict(&service, "model-protocol-openai-image").await;
+    assert!(message.contains("protocol `openai-http` does not support task `image_generation`"));
+
+    write_task_load_model(
+        &home,
+        "model-protocol-openai-video",
+        &["video_generation"],
+        "openai-media",
+        &package_digest,
+    );
+    let message = expect_load_conflict(&service, "model-protocol-openai-video").await;
+    assert!(message.contains("protocol `openai-http` does not support task `video_generation`"));
 
     write_task_load_model(
         &home,

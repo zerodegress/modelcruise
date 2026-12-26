@@ -64,7 +64,9 @@ pub struct ProcessSummary {
 
 impl Service {
     pub async fn shutdown(&self) {
+        self.jobs.cancel_active();
         self.runtime.shutdown().await;
+        self.jobs.abort_workers();
     }
 
     pub async fn load_model(&self, name: &str) -> Result<ModelLoadResponse, AppError> {
@@ -293,7 +295,7 @@ impl Service {
         Ok(())
     }
 
-    async fn build_load_request(&self, name: &str) -> Result<LoadRequest, AppError> {
+    pub(crate) async fn build_load_request(&self, name: &str) -> Result<LoadRequest, AppError> {
         if !is_valid_identifier(name) {
             return Err(AppError::NotFound(format!("model `{name}` not found")));
         }

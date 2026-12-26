@@ -1,11 +1,13 @@
 mod catalog;
 mod engines;
+mod jobs;
 mod models;
 mod pull;
 mod runtime;
 mod sources;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use modelcruise_core::config::ValidationIssue;
 use modelcruise_runtime::Runtime;
@@ -15,6 +17,7 @@ use modelcruise_store::Store;
 pub use modelcruise_core::engine::EngineDefinition;
 pub use modelcruise_core::lock::ModelLock;
 pub use modelcruise_core::model::ModelManifest;
+pub use modelcruise_core::model::Task;
 pub use modelcruise_core::sources_config::SourceEntry;
 pub use modelcruise_runtime::{ChatResponse, InferenceResponse};
 pub use modelcruise_sources::packages::InstalledPackage;
@@ -24,6 +27,12 @@ pub use crate::engines::DriverDetailResponse;
 pub use crate::engines::DriverInstallResponse;
 pub use crate::engines::EngineDetailResponse;
 pub use crate::engines::EngineInstallResponse;
+pub use crate::jobs::DEFAULT_JOB_RETENTION_SECS;
+pub use crate::jobs::Job;
+pub use crate::jobs::JobDownload;
+pub use crate::jobs::JobFile;
+pub use crate::jobs::JobStatus;
+pub use crate::jobs::JobSubscription;
 pub use crate::models::ModelDetail;
 pub use crate::models::ModelSummary;
 pub use crate::pull::DefinitionMode;
@@ -62,12 +71,14 @@ pub struct ServiceOptions {
     pub modelscope_endpoint: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Service {
     store: Store,
     local_registry: Option<PathBuf>,
-    client: ModelSourceClient,
+    client: Arc<ModelSourceClient>,
     endpoints: SourceEndpoints,
-    runtime: Runtime,
+    runtime: Arc<Runtime>,
+    jobs: Arc<crate::jobs::JobManager>,
 }
 
 impl Service {
@@ -104,12 +115,14 @@ impl Service {
         let client = ModelSourceClient::new(endpoints.clone())
             .map_err(|error| AppError::Internal(error.to_string()))?;
         let runtime = Runtime::new().map_err(|error| AppError::Internal(error.to_string()))?;
+        let jobs = crate::jobs::JobManager::open(store.jobs_dir().to_path_buf())?;
         Ok(Self {
             store,
             local_registry,
-            client,
+            client: Arc::new(client),
             endpoints,
-            runtime,
+            runtime: Arc::new(runtime),
+            jobs: Arc::new(jobs),
         })
     }
 

@@ -33,7 +33,7 @@ pub enum StoreError {
     HomeUnavailable,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
     sources: PathBuf,
