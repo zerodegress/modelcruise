@@ -11,8 +11,8 @@ readme.workspace = true
 workspace = true
 
 [dependencies]
-modelcruise-core = { path = "../modelcruise-core", version = "0.1.0" }
-modelcruise-store = { path = "../modelcruise-store", version = "0.1.0" }
+modelcruise-core = { path = "../modelcruise-core", version = "0.2.0" }
+modelcruise-store = { path = "../modelcruise-store", version = "0.2.0" }
 serde.workspace = true
 reqwest.workspace = true
 tokio.workspace = true

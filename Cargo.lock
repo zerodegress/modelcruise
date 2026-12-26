@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "modelcruise-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "flate2",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "modelcruise-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "hex",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "modelcruise-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "flate2",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "modelcruise-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "semver",
  "serde",
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "modelcruise-engines"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "minijinja",
  "modelcruise-core",
@@ -1088,7 +1088,7 @@ dependencies = [
 
 [[package]]
 name = "modelcruise-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "modelcruise-core",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "modelcruise-sources"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "futures-util",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "modelcruise-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "hex",

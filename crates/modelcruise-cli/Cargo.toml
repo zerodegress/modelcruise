@@ -15,14 +15,14 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-modelcruise-sources = { path = "../modelcruise-sources", version = "0.1.0" }
-modelcruise-api = { path = "../modelcruise-api", version = "0.1.0" }
+modelcruise-sources = { path = "../modelcruise-sources", version = "0.2.0" }
+modelcruise-api = { path = "../modelcruise-api", version = "0.2.0" }
 clap.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-modelcruise-app = { path = "../modelcruise-app", version = "0.1.0" }
+modelcruise-app = { path = "../modelcruise-app", version = "0.2.0" }
 reqwest.workspace = true
 futures-util.workspace = true
 

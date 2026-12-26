@@ -11,16 +11,16 @@ readme.workspace = true
 workspace = true
 
 [dependencies]
-modelcruise-core = { path = "../modelcruise-core", version = "0.1.0" }
-modelcruise-store = { path = "../modelcruise-store", version = "0.1.0" }
-modelcruise-sources = { path = "../modelcruise-sources", version = "0.1.0" }
+modelcruise-core = { path = "../modelcruise-core", version = "0.2.0" }
+modelcruise-store = { path = "../modelcruise-store", version = "0.2.0" }
+modelcruise-sources = { path = "../modelcruise-sources", version = "0.2.0" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 sha2.workspace = true
 hex.workspace = true
-modelcruise-runtime = { path = "../modelcruise-runtime", version = "0.1.0" }
+modelcruise-runtime = { path = "../modelcruise-runtime", version = "0.2.0" }
 reqwest.workspace = true
 semver.workspace = true
 
