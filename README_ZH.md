@@ -136,3 +136,7 @@ cargo test --workspace
 ```
 
 关于 crate 划分与运行时设计请参见 [docs/architecture.md](docs/architecture.md)，贡献与 AI Agent 开发规范请参见 [AGENTS.md](AGENTS.md)。
+
+## 许可证
+
+采用 Apache License 2.0 授权，详见 [LICENSE](LICENSE)。

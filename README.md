@@ -136,3 +136,7 @@ cargo test --workspace
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the crate map and runtime design, and [AGENTS.md](AGENTS.md) for contributor and coding-agent rules.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
