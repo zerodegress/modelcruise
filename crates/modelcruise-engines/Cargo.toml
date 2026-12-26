@@ -1,0 +1,18 @@
+[package]
+name = "modelcruise-engines"
+version.workspace = true
+edition.workspace = true
+description = "Engine and driver command assembly and config template rendering for ModelCruise."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+modelcruise-core = { path = "../modelcruise-core", version = "0.1.0" }
+toml.workspace = true
+thiserror.workspace = true
+minijinja.workspace = true
+serde.workspace = true

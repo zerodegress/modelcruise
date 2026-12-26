@@ -7,36 +7,36 @@ ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axu
 The workspace is organized as a strict bottom-up dependency DAG:
 
 ```text
-mc-core   mc-store
-   │         │
-   ├────┬────┘
-   ▼    ▼
-mc-sources   mc-engines
-   │             │
-   │             ▼
-   │         mc-runtime
-   │             │
-   └──────┬──────┘
-          ▼
-        mc-app
-          │
-          ▼
-        mc-api
-          │
-          ▼
-        mc-cli
+modelcruise-core   modelcruise-store
+        │                  │
+        ├─────────┬────────┘
+        ▼         ▼
+modelcruise-sources   modelcruise-engines
+        │                    │
+        │                    ▼
+        │            modelcruise-runtime
+        │                    │
+        └──────────┬─────────┘
+                   ▼
+            modelcruise-app
+                   │
+                   ▼
+            modelcruise-api
+                   │
+                   ▼
+            modelcruise-cli
 ```
 
 | Crate | Responsibility |
 | --- | --- |
-| `mc-core` | Pure domain schemas (`model`, `engine`, `package`, `registry`, `sources_config`, `lock`), strict TOML validation (`parse_toml`, `Validate`), version schemes (`semver`, `llama-build`), and engine/driver package resolution. No I/O. |
-| `mc-store` | `$MC_HOME` directory initialization (`Store`), atomic file writes (`write_atomic`), and SHA-256 content-addressed blob storage (`BlobStore`). |
-| `mc-sources` | Offline registry loading and linting, Git source cloning/updating, model weight resolution/downloading (`hf://`, `ms://`, `https://`, `file:///`), and package archive installation (`zip`, `tar`, `tar.gz`, `tar.zst`). |
-| `mc-engines` | Command/argument assembly, `{...}` placeholder rendering, typed parameter validation, and strict MiniJinja config template rendering. |
-| `mc-runtime` | Supervised engine and driver process groups (`nix`), readiness probing, `max_in_flight` concurrency limiting, `idle_timeout_secs` unloading, and loopback HTTP inference proxying. |
-| `mc-app` | Application `Service` coordinating catalog merging, package management, model pull/create/delete, task/protocol validation, and runtime lifecycle calls. |
-| `mc-api` | `axum` HTTP server mapping `/healthz`, `/api/v1/*`, and `/v1/*` routes to `mc-app::Service`, including NDJSON and SSE streaming. |
-| `mc-cli` | `mc` CLI binary (`clap`). Runs `mc serve` and offline `mc source lint` directly; all other commands talk to `mc serve` over HTTP (`MC_SERVER`). |
+| `modelcruise-core` | Pure domain schemas (`model`, `engine`, `package`, `registry`, `sources_config`, `lock`), strict TOML validation (`parse_toml`, `Validate`), version schemes (`semver`, `llama-build`), and engine/driver package resolution. No I/O. |
+| `modelcruise-store` | `$MC_HOME` directory initialization (`Store`), atomic file writes (`write_atomic`), and SHA-256 content-addressed blob storage (`BlobStore`). |
+| `modelcruise-sources` | Offline registry loading and linting, Git source cloning/updating, model weight resolution/downloading (`hf://`, `ms://`, `https://`, `file:///`), and package archive installation (`zip`, `tar`, `tar.gz`, `tar.zst`). |
+| `modelcruise-engines` | Command/argument assembly, `{...}` placeholder rendering, typed parameter validation, and strict MiniJinja config template rendering. |
+| `modelcruise-runtime` | Supervised engine and driver process groups (`nix`), readiness probing, `max_in_flight` concurrency limiting, `idle_timeout_secs` unloading, and loopback HTTP inference proxying. |
+| `modelcruise-app` | Application `Service` coordinating catalog merging, package management, model pull/create/delete, task/protocol validation, and runtime lifecycle calls. |
+| `modelcruise-api` | `axum` HTTP server mapping `/healthz`, `/api/v1/*`, and `/v1/*` routes to `modelcruise-app::Service`, including NDJSON and SSE streaming. |
+| `modelcruise-cli` | `mc` CLI binary (`clap`). Runs `mc serve` and offline `mc source lint` directly; all other commands talk to `mc serve` over HTTP (`MC_SERVER`). |
 
 ## Data Directory Layout (`$MC_HOME`)
 
@@ -67,7 +67,7 @@ $MC_HOME/
 
 ## Catalog Precedence
 
-When resolving models, engines, and packages, `mc-app` merges registries in order:
+When resolving models, engines, and packages, `modelcruise-app` merges registries in order:
 
 1. Local registry directory, if provided via `--registry`, `MC_REGISTRY`, or an auto-detected `./registry.toml` in the server working directory.
 2. Cached Git sources in the order listed in `$MC_HOME/sources.toml`.

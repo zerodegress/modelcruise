@@ -1,0 +1,27 @@
+[package]
+name = "modelcruise-runtime"
+version.workspace = true
+edition.workspace = true
+description = "Supervised engine and driver processes and HTTP inference proxying for ModelCruise."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+modelcruise-core = { path = "../modelcruise-core", version = "0.1.0" }
+modelcruise-engines = { path = "../modelcruise-engines", version = "0.1.0" }
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+nix.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

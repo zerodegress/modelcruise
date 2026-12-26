@@ -20,45 +20,45 @@ Rules and engineering constraints for coding agents working in `modelcruise`.
 Respect the strict bottom-up crate DAG. Never introduce reverse or cyclic dependencies:
 
 ```text
-mc-core   mc-store
-   │         │
-   ├────┬────┘
-   ▼    ▼
-mc-sources   mc-engines (depends on mc-core only)
-   │             │
-   │             ▼
-   │         mc-runtime
-   │             │
-   └──────┬──────┘
-          ▼
-        mc-app
-          │
-          ▼
-        mc-api
-          │
-          ▼
-        mc-cli (depends on mc-api, mc-app, mc-sources)
+modelcruise-core   modelcruise-store
+        │                  │
+        ├─────────┬────────┘
+        ▼         ▼
+modelcruise-sources   modelcruise-engines (depends on modelcruise-core only)
+        │                    │
+        │                    ▼
+        │            modelcruise-runtime
+        │                    │
+        └──────────┬─────────┘
+                   ▼
+            modelcruise-app
+                   │
+                   ▼
+            modelcruise-api
+                   │
+                   ▼
+            modelcruise-cli (depends on modelcruise-api, modelcruise-app, modelcruise-sources)
 ```
 
 Crate responsibilities:
 
-- `mc-core`: Pure domain schemas (`model`, `engine`, `package`, `registry`, `sources_config`, `lock`), validation (`Validate`, `parse_toml`), version schemes (`semver`, `llama-build`), and engine/driver resolution (`resolver`). **No filesystem, network, or async I/O.**
-- `mc-store`: `$MC_HOME` directory layout (`Store`), atomic file writes (`write_atomic`), and SHA-256 content-addressed storage (`BlobStore`). **No dependency on `mc-core`.**
-- `mc-sources`: Offline registry loading and linting (`registry`), Git source cloning/updating (`sources`), model URI resolution/downloading (`models`), and package archive extraction/installation (`packages`).
-- `mc-engines`: Engine/driver command assembly, placeholder substitution, parameter validation (`command`), and strict MiniJinja config template rendering (`template`).
-- `mc-runtime`: Supervised engine and driver process groups (`nix`), readiness probing, per-model `max_in_flight` concurrency limiting, `idle_timeout_secs` unloading, and HTTP inference proxying.
-- `mc-app`: Application `Service` orchestrating catalog merge, package installation/removal, model pull/create/lock/delete, task/protocol preflight checks, and runtime calls.
-- `mc-api`: Thin `axum` HTTP layer mapping routes to `mc-app::Service`, serializing JSON/NDJSON/SSE responses, and translating `AppError` to HTTP status codes. Keep business logic in `mc-app`, not in route handlers.
-- `mc-cli`: `mc` binary (`clap`). Except for `mc serve` and offline `mc source lint`, all CLI commands must talk to the running daemon over HTTP via `ApiClient` (`MC_SERVER`).
+- `modelcruise-core`: Pure domain schemas (`model`, `engine`, `package`, `registry`, `sources_config`, `lock`), validation (`Validate`, `parse_toml`), version schemes (`semver`, `llama-build`), and engine/driver resolution (`resolver`). **No filesystem, network, or async I/O.**
+- `modelcruise-store`: `$MC_HOME` directory layout (`Store`), atomic file writes (`write_atomic`), and SHA-256 content-addressed storage (`BlobStore`). **No dependency on `modelcruise-core`.**
+- `modelcruise-sources`: Offline registry loading and linting (`registry`), Git source cloning/updating (`sources`), model URI resolution/downloading (`models`), and package archive extraction/installation (`packages`).
+- `modelcruise-engines`: Engine/driver command assembly, placeholder substitution, parameter validation (`command`), and strict MiniJinja config template rendering (`template`).
+- `modelcruise-runtime`: Supervised engine and driver process groups (`nix`), readiness probing, per-model `max_in_flight` concurrency limiting, `idle_timeout_secs` unloading, and HTTP inference proxying.
+- `modelcruise-app`: Application `Service` orchestrating catalog merge, package installation/removal, model pull/create/lock/delete, task/protocol preflight checks, and runtime calls.
+- `modelcruise-api`: Thin `axum` HTTP layer mapping routes to `modelcruise-app::Service`, serializing JSON/NDJSON/SSE responses, and translating `AppError` to HTTP status codes. Keep business logic in `modelcruise-app`, not in route handlers.
+- `modelcruise-cli`: `mc` binary (`clap`). Except for `mc serve` and offline `mc source lint`, all CLI commands must talk to the running daemon over HTTP via `ApiClient` (`MC_SERVER`).
 
-When a feature spans multiple layers, implement and verify bottom-up: `mc-core` -> `mc-store`/`mc-sources`/`mc-engines` -> `mc-runtime` -> `mc-app` -> `mc-api` -> `mc-cli` -> docs.
+When a feature spans multiple layers, implement and verify bottom-up: `modelcruise-core` -> `modelcruise-store`/`modelcruise-sources`/`modelcruise-engines` -> `modelcruise-runtime` -> `modelcruise-app` -> `modelcruise-api` -> `modelcruise-cli` -> docs.
 
 ## 3. Rust, Style, and Error-Handling Rules
 
 - **Toolchain**: Rust `stable` (`rust-toolchain.toml`), edition `2024`, workspace `resolver = "3"`.
 - **No unsafe**: `[workspace.lints.rust] unsafe_code = "forbid"` applies to every crate. Every crate `Cargo.toml` must keep `[lints] workspace = true`; never add `unsafe` blocks or weaken lints.
 - **Dependencies**: declare shared dependencies in root `[workspace.dependencies]` and inherit them with `.workspace = true`.
-- **Typed errors**: define crate-level errors with `thiserror::Error`. In `mc-app`, map failures to `AppError` variants consistently, as `mc-api` maps them directly to HTTP status codes:
+- **Typed errors**: define crate-level errors with `thiserror::Error`. In `modelcruise-app`, map failures to `AppError` variants consistently, as `modelcruise-api` maps them directly to HTTP status codes:
   - `AppError::Invalid` -> `400 Bad Request`
   - `AppError::NotFound` -> `404 Not Found`
   - `AppError::Conflict` -> `409 Conflict`
@@ -71,14 +71,14 @@ When a feature spans multiple layers, implement and verify bottom-up: `mc-core` 
 ## 4. Schema, Storage, and Resolution Invariants
 
 - **Strict TOML schemas**:
-  - Every configuration document must require `schema = 1`, derive `#[serde(deny_unknown_fields)]`, implement `mc_core::config::Validate`, and be parsed through `mc_core::config::parse_toml`.
+  - Every configuration document must require `schema = 1`, derive `#[serde(deny_unknown_fields)]`, implement `modelcruise_core::config::Validate`, and be parsed through `modelcruise_core::config::parse_toml`.
   - Report nested validation errors with dotted/indexed paths (e.g. `engine.version`, `provides[0].engine`, `params.ctx_size.min`).
 - **Identifiers**: length `1..=100`, matching `^[a-z0-9][a-z0-9._-]*$`. Validate all user-supplied names (models, engines, drivers, sources, variants, params, template targets) before using them in filesystem paths.
 - **Path safety**:
   - Reject NUL bytes, backslashes (`\`), absolute paths, Windows drive prefixes, `.` and `..` segments for relative paths (config templates, package entrypoints, archive entries).
   - Canonicalize and verify containment within the expected root directory before reading templates or executing package entrypoints.
 - **Atomic writes and locks**:
-  - Persist manifests, `sources.toml`, and `model.lock.json` via `mc_store::write_atomic`.
+  - Persist manifests, `sources.toml`, and `model.lock.json` via `modelcruise_store::write_atomic`.
   - Store downloaded model files in `BlobStore` (`$MC_HOME/blobs/sha256/<hex>`) and verify SHA-256 digests when declared.
   - Refuse removing any installed engine or driver package that is still referenced by a stored `model.lock.json`.
 - **Deterministic resolution**:
@@ -87,14 +87,14 @@ When a feature spans multiple layers, implement and verify bottom-up: `mc-core` 
 - **Task and protocol gating**:
   - Check model tasks against `engine.tasks` and `engine.protocol.supports(task)` at pull and load (`409 Conflict` on mismatch).
   - Check that the target model declares the requested task on every inference request (`400 Bad Request` if missing).
-  - Supported protocol/task pairs live in `mc_core::engine::Protocol::supports` and `mc_runtime::runtime::resolve_endpoint`; keep them strictly aligned.
+  - Supported protocol/task pairs live in `modelcruise_core::engine::Protocol::supports` and `modelcruise_runtime::runtime::resolve_endpoint`; keep them strictly aligned.
 
 ## 5. Runtime and Process Supervision Invariants
 
 - Spawn engine and driver processes in dedicated process groups and terminate via `killpg`, escalating to `SIGKILL` after `shutdown_grace_secs` (default `10s`).
 - Never leave orphan processes: if engine readiness times out, driver spawn fails, driver readiness times out, a process dies, a model is unloaded, or the server shuts down, terminate both driver and engine process groups.
 - Hold `InferenceGuard` (which owns both the `max_in_flight` semaphore permit and the `ActivityTracker` guard) for the entire duration of streaming responses (including SSE) so concurrency limits and `idle_timeout_secs` accurately reflect in-flight streams.
-- Keep `mc-engines` template rendering strict (`UndefinedBehavior::Strict`, `AutoEscape::None`, no template loader) and reject unknown `{...}` placeholders in command/arg strings.
+- Keep `modelcruise-engines` template rendering strict (`UndefinedBehavior::Strict`, `AutoEscape::None`, no template loader) and reject unknown `{...}` placeholders in command/arg strings.
 - Route inference traffic exclusively over loopback (`127.0.0.1`) with `reqwest::Client::builder().no_proxy()`.
 
 ## 6. Testing and Verification Rules
@@ -109,7 +109,7 @@ cargo test --workspace
 
 Testing rules:
 
-- **Offline and isolated**: tests must never require live internet access or touch real user home directories. Use `tempfile` for `$MC_HOME` and registries, `wiremock` for HTTP endpoints, and `tower::ServiceExt` for `mc-api` router tests.
+- **Offline and isolated**: tests must never require live internet access or touch real user home directories. Use `tempfile` for `$MC_HOME` and registries, `wiremock` for HTTP endpoints, and `tower::ServiceExt` for `modelcruise-api` router tests.
 - **Neutral fixtures**: use neutral names (`example`, `example.com`, `tiny-chat`, etc.). Never include personal paths, private domains, or real tokens/credentials.
 - **Environment isolation in CLI tests**: explicitly set or remove `MC_HOME`, `MC_SERVER`, `MC_REGISTRY`, and `RUST_LOG` when spawning `mc`.
 - **Coverage**: add or update integration tests in the affected crate's `tests/` directory whenever changing schemas, resolution, storage, runtime supervision, HTTP routes, or CLI commands.

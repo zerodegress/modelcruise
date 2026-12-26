@@ -956,142 +956,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
-name = "mc-api"
-version = "0.1.0"
-dependencies = [
- "axum",
- "flate2",
- "futures-util",
- "mc-app",
- "reqwest",
- "serde",
- "serde_json",
- "tar",
- "tempfile",
- "thiserror",
- "tokio",
- "tower",
-]
-
-[[package]]
-name = "mc-app"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "hex",
- "mc-core",
- "mc-runtime",
- "mc-sources",
- "mc-store",
- "reqwest",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "thiserror",
- "tokio",
- "wiremock",
-]
-
-[[package]]
-name = "mc-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "flate2",
- "futures-util",
- "mc-api",
- "mc-app",
- "mc-sources",
- "reqwest",
- "serde_json",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "wiremock",
-]
-
-[[package]]
-name = "mc-core"
-version = "0.1.0"
-dependencies = [
- "semver",
- "serde",
- "serde_json",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "mc-engines"
-version = "0.1.0"
-dependencies = [
- "mc-core",
- "minijinja",
- "serde",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "mc-runtime"
-version = "0.1.0"
-dependencies = [
- "mc-core",
- "mc-engines",
- "nix",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
- "wiremock",
-]
-
-[[package]]
-name = "mc-sources"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "futures-util",
- "globset",
- "hex",
- "mc-core",
- "mc-store",
- "reqwest",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "wiremock",
- "zip",
- "zstd",
-]
-
-[[package]]
-name = "mc-store"
-version = "0.1.0"
-dependencies = [
- "directories",
- "hex",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1138,6 +1002,142 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "modelcruise-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "flate2",
+ "futures-util",
+ "modelcruise-app",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "modelcruise-app"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hex",
+ "modelcruise-core",
+ "modelcruise-runtime",
+ "modelcruise-sources",
+ "modelcruise-store",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
+name = "modelcruise-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "futures-util",
+ "modelcruise-api",
+ "modelcruise-app",
+ "modelcruise-sources",
+ "reqwest",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
+name = "modelcruise-core"
+version = "0.1.0"
+dependencies = [
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "modelcruise-engines"
+version = "0.1.0"
+dependencies = [
+ "minijinja",
+ "modelcruise-core",
+ "serde",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "modelcruise-runtime"
+version = "0.1.0"
+dependencies = [
+ "modelcruise-core",
+ "modelcruise-engines",
+ "nix",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
+name = "modelcruise-sources"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "futures-util",
+ "globset",
+ "hex",
+ "modelcruise-core",
+ "modelcruise-store",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "wiremock",
+ "zip",
+ "zstd",
+]
+
+[[package]]
+name = "modelcruise-store"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "hex",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

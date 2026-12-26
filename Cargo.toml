@@ -1,13 +1,13 @@
 [workspace]
 members = [
-    "crates/mc-core",
-    "crates/mc-store",
-    "crates/mc-sources",
-    "crates/mc-engines",
-    "crates/mc-runtime",
-    "crates/mc-app",
-    "crates/mc-api",
-    "crates/mc-cli",
+    "crates/modelcruise-core",
+    "crates/modelcruise-store",
+    "crates/modelcruise-sources",
+    "crates/modelcruise-engines",
+    "crates/modelcruise-runtime",
+    "crates/modelcruise-app",
+    "crates/modelcruise-api",
+    "crates/modelcruise-cli",
 ]
 resolver = "3"
 

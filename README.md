@@ -33,7 +33,7 @@ ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axu
 ### Build
 
 ```sh
-cargo build -p mc-cli
+cargo build -p modelcruise-cli
 ./target/debug/mc --help
 ```
 

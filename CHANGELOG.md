@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Core schemas & resolution**: Rust workspace (`mc-core`, `mc-store`, `mc-sources`, `mc-engines`, `mc-runtime`, `mc-app`, `mc-api`, `mc-cli`) with strict `schema = 1` TOML manifests (`registry`, `model`, `engine`, `package`, `sources`, and `model.lock.json`), `semver` and `llama-build` version schemes, and deterministic engine/driver package resolution.
+- **Core schemas & resolution**: Rust workspace (`modelcruise-core`, `modelcruise-store`, `modelcruise-sources`, `modelcruise-engines`, `modelcruise-runtime`, `modelcruise-app`, `modelcruise-api`, `modelcruise-cli`) with strict `schema = 1` TOML manifests (`registry`, `model`, `engine`, `package`, `sources`, and `model.lock.json`), `semver` and `llama-build` version schemes, and deterministic engine/driver package resolution.
 - **Registry sources & linting**: Git registry source management (`mc source add`, `list`, `update`, `remove`) and offline registry validation (`mc source lint` with human-readable and `--json` output).
 - **Model sources & storage**: Unified model source URIs (`hf://`, `ms://`, `https://`, `file:///`) with glob filtering, SHA-256 verification, atomic writes, content-addressed blob storage, and model locks (`mc pull`, `mc create -f`, `mc list`, `mc show`, `mc rm`).
 - **Engine, driver, and package management**: Install, inspect, and remove engine and driver packages (`mc engine install/list/show`, `mc driver install/list/show`, `mc package list/remove`); package removal is refused while referenced by a stored model lock, and `mc pull`, `mc load`, and `mc ps` include driver details.

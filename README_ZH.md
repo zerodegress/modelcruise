@@ -33,7 +33,7 @@ ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多�
 ### 构建
 
 ```sh
-cargo build -p mc-cli
+cargo build -p modelcruise-cli
 ./target/debug/mc --help
 ```
 
