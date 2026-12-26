@@ -15,3 +15,6 @@ pub use runtime::LoadRequest;
 pub use runtime::ProcessInfo;
 pub use runtime::Runtime;
 pub use runtime::RuntimeError;
+pub use runtime::SdcppArtifact;
+pub use runtime::SdcppJob;
+pub use runtime::SdcppPoll;

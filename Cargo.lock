@@ -1090,6 +1090,7 @@ dependencies = [
 name = "modelcruise-runtime"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "modelcruise-core",
  "modelcruise-engines",
  "nix",

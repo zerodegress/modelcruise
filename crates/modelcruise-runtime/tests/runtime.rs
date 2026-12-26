@@ -1551,6 +1551,7 @@ async fn infer_routes_tasks_to_protocol_endpoints() {
     let chat_reply = json!({"endpoint": "chat"});
     let embedding_reply = json!({"endpoint": "embeddings"});
     let rerank_reply = json!({"endpoint": "rerank"});
+    let image_reply = json!({"created": 1700000000, "data": [{"b64_json": "AAAA"}]});
     let chat_body = json!({
         "model": "router-model",
         "messages": [{"role": "user", "content": "hello"}],
@@ -1561,6 +1562,11 @@ async fn infer_routes_tasks_to_protocol_endpoints() {
         "model": "router-model",
         "query": "hello",
         "documents": ["one", "two"]
+    });
+    let image_body = json!({
+        "model": "router-model",
+        "prompt": "a lovely cat",
+        "size": "512x512"
     });
     for (endpoint, body, reply) in [
         (
@@ -1574,6 +1580,11 @@ async fn infer_routes_tasks_to_protocol_endpoints() {
             embedding_reply.clone(),
         ),
         ("/v1/rerank", rerank_body.clone(), rerank_reply.clone()),
+        (
+            "/v1/images/generations",
+            image_body.clone(),
+            image_reply.clone(),
+        ),
     ] {
         Mock::given(method("POST"))
             .and(path(endpoint))
@@ -1585,7 +1596,12 @@ async fn infer_routes_tasks_to_protocol_endpoints() {
     let temp = tempdir().unwrap();
     let runtime = Runtime::new().unwrap();
     let mut definition = dummy_engine(Some("/health"), 5, 1);
-    definition.tasks = vec![Task::Chat, Task::Embedding, Task::Rerank];
+    definition.tasks = vec![
+        Task::Chat,
+        Task::Embedding,
+        Task::Rerank,
+        Task::ImageGeneration,
+    ];
     let info = runtime
         .load(load_request(
             "router-model",
@@ -1599,6 +1615,7 @@ async fn infer_routes_tasks_to_protocol_endpoints() {
         (InferenceTask::Chat, &chat_body, &chat_reply),
         (InferenceTask::Embedding, &embedding_body, &embedding_reply),
         (InferenceTask::Rerank, &rerank_body, &rerank_reply),
+        (InferenceTask::ImageGeneration, &image_body, &image_reply),
     ];
     for (task, body, reply) in cases {
         let (response, guard) = runtime
@@ -1626,7 +1643,7 @@ async fn infer_routes_tasks_to_protocol_endpoints() {
         .iter()
         .filter(|request| request.method.as_str() == "POST")
         .collect();
-    assert_eq!(posts.len(), 4);
+    assert_eq!(posts.len(), 5);
     assert_eq!(
         posts
             .iter()
@@ -1648,6 +1665,13 @@ async fn infer_routes_tasks_to_protocol_endpoints() {
             .count(),
         1
     );
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|request| request.url.path() == "/v1/images/generations")
+            .count(),
+        1
+    );
     for request in posts
         .iter()
         .filter(|request| request.url.path() == "/v1/chat/completions")
@@ -1658,6 +1682,7 @@ async fn infer_routes_tasks_to_protocol_endpoints() {
     for (endpoint, expected) in [
         ("/v1/embeddings", embedding_body.clone()),
         ("/v1/rerank", rerank_body.clone()),
+        ("/v1/images/generations", image_body.clone()),
     ] {
         let request = posts
             .iter()
@@ -2512,4 +2537,333 @@ async fn shutdown_waits_for_reaper_to_finish_stopping_idle_model() {
     assert!(wait_for_process_gone(engine_pid).await);
     assert!(wait_for_process_gone(child_pid).await);
     assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn sdcpp_job_submits_polls_decodes_and_cancels() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let image_body = json!({
+        "prompt": "a lovely cat",
+        "width": 512,
+        "height": 512,
+        "sample_params": {"sample_steps": 4}
+    });
+    Mock::given(method("POST"))
+        .and(path("/sdcpp/v1/img_gen"))
+        .and(body_json(image_body.clone()))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "id": "sd-img-1",
+            "kind": "img_gen",
+            "status": "queued",
+            "created": 1700000000000_i64,
+            "poll_url": "/sdcpp/v1/jobs/sd-img-1"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sdcpp/v1/jobs/sd-img-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "sd-img-1",
+            "kind": "img_gen",
+            "status": "generating",
+            "progress": {"stage": "sampling", "completed": 2, "total": 4}
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sdcpp/v1/jobs/sd-img-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "sd-img-1",
+            "kind": "img_gen",
+            "status": "completed",
+            "result": {
+                "output_format": "png",
+                "images": [{"index": 0, "b64_json": "c2QtaW1hZ2UtYnl0ZXM="}]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sdcpp/v1/jobs/sd-img-1/cancel"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "sd-img-1",
+            "status": "cancelled",
+            "cancel_requested": true
+        })))
+        .mount(&server)
+        .await;
+    let video_body = json!({"prompt": "a walking cat", "video_frames": 33, "fps": 16});
+    Mock::given(method("POST"))
+        .and(path("/sdcpp/v1/vid_gen"))
+        .and(body_json(video_body.clone()))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "id": "sd-vid-1",
+            "kind": "vid_gen",
+            "status": "queued",
+            "created": 1700000000001_i64,
+            "poll_url": "/sdcpp/v1/jobs/sd-vid-1"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sdcpp/v1/jobs/sd-vid-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "sd-vid-1",
+            "kind": "vid_gen",
+            "status": "completed",
+            "result": {
+                "output_format": "webm",
+                "mime_type": "video/webm",
+                "b64_json": "c2QtdmlkZW8tYnl0ZXM=",
+                "fps": 16,
+                "frame_count": 33
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.tasks = vec![Task::ImageGeneration, Task::VideoGeneration];
+    definition.protocol = Protocol::SdcppHttp;
+    definition.lifecycle.max_in_flight = Some(1);
+    let info = runtime
+        .load(load_request(
+            "sdcpp-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+
+    let invalid = runtime
+        .start_sdcpp_job(
+            "sdcpp-model",
+            InferenceTask::ImageGeneration,
+            &json!("not-object"),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        invalid
+            .to_string()
+            .contains("request body must be a JSON object")
+    );
+
+    let image_job = runtime
+        .start_sdcpp_job("sdcpp-model", InferenceTask::ImageGeneration, &image_body)
+        .await
+        .unwrap();
+    assert_eq!(image_job.job_id(), "sd-img-1");
+    assert!(image_job.holds_permit());
+    let busy = runtime
+        .start_sdcpp_job("sdcpp-model", InferenceTask::VideoGeneration, &video_body)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(busy, RuntimeError::Busy { .. }));
+
+    let poll = image_job.poll().await.unwrap();
+    let modelcruise_runtime::SdcppPoll::Pending { progress } = poll else {
+        panic!("expected pending poll result");
+    };
+    assert!((progress.expect("progress hint") - 0.45).abs() < 1e-9);
+
+    let poll = image_job.poll().await.unwrap();
+    let modelcruise_runtime::SdcppPoll::Completed { files } = poll else {
+        panic!("expected completed poll result");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].filename, "image-0.png");
+    assert_eq!(files[0].content_type, "image/png");
+    assert_eq!(files[0].bytes, b"sd-image-bytes");
+
+    image_job.cancel().await.unwrap();
+    drop(image_job);
+
+    let video_job = runtime
+        .start_sdcpp_job("sdcpp-model", InferenceTask::VideoGeneration, &video_body)
+        .await
+        .unwrap();
+    assert_eq!(video_job.job_id(), "sd-vid-1");
+    assert!(video_job.holds_permit());
+    let poll = video_job.poll().await.unwrap();
+    let modelcruise_runtime::SdcppPoll::Completed { files } = poll else {
+        panic!("expected completed video poll result");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].filename, "video-0.webm");
+    assert_eq!(files[0].content_type, "video/webm");
+    assert_eq!(files[0].bytes, b"sd-video-bytes");
+    drop(video_job);
+
+    let requests = server.received_requests().await.unwrap();
+    let cancel_requests = requests
+        .iter()
+        .filter(|request| request.url.path() == "/sdcpp/v1/jobs/sd-img-1/cancel")
+        .count();
+    assert_eq!(cancel_requests, 1);
+    let image_polls = requests
+        .iter()
+        .filter(|request| {
+            request.method.as_str() == "GET" && request.url.path() == "/sdcpp/v1/jobs/sd-img-1"
+        })
+        .count();
+    assert_eq!(image_polls, 2);
+
+    runtime.unload("sdcpp-model").await.unwrap();
+    assert!(process_gone(info.pid));
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn sdcpp_job_reports_upstream_failures_and_gates_protocols() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let bad_body = json!({"prompt": "bad request"});
+    Mock::given(method("POST"))
+        .and(path("/sdcpp/v1/img_gen"))
+        .and(body_json(bad_body.clone()))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"error": "invalid request parameters"})),
+        )
+        .mount(&server)
+        .await;
+    let failed_body = json!({"prompt": "fails later"});
+    Mock::given(method("POST"))
+        .and(path("/sdcpp/v1/img_gen"))
+        .and(body_json(failed_body.clone()))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "id": "sd-fail-1",
+            "kind": "img_gen",
+            "status": "queued",
+            "created": 1700000000002_i64,
+            "poll_url": "/sdcpp/v1/jobs/sd-fail-1"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sdcpp/v1/jobs/sd-fail-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "sd-fail-1",
+            "kind": "img_gen",
+            "status": "failed",
+            "result": null,
+            "error": {
+                "code": "generation_failed",
+                "message": "generate_image returned empty results"
+            }
+        })))
+        .mount(&server)
+        .await;
+    let openai_body = json!({"model": "openai-image-model", "prompt": "hello"});
+    Mock::given(method("POST"))
+        .and(path("/v1/images/generations"))
+        .and(body_json(openai_body.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "created": 1700000000,
+            "data": [{"b64_json": "AAAA"}]
+        })))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let port = Some(server.address().port());
+    let mut sdcpp = dummy_engine(Some("/health"), 5, 1);
+    sdcpp.tasks = vec![Task::ImageGeneration, Task::VideoGeneration];
+    sdcpp.protocol = Protocol::SdcppHttp;
+    let sdcpp_info = runtime
+        .load(load_request("sdcpp-model", sdcpp, port, &temp))
+        .await
+        .unwrap();
+    let mut comfy = dummy_engine(Some("/health"), 5, 1);
+    comfy.tasks = vec![Task::ImageGeneration, Task::VideoGeneration];
+    comfy.protocol = Protocol::ComfyuiHttp;
+    let comfy_info = runtime
+        .load(load_request("comfy-image-model", comfy, port, &temp))
+        .await
+        .unwrap();
+    let mut openai = dummy_engine(Some("/health"), 5, 1);
+    openai.tasks = vec![Task::ImageGeneration];
+    let openai_info = runtime
+        .load(load_request("openai-image-model", openai, port, &temp))
+        .await
+        .unwrap();
+
+    let error = runtime
+        .start_sdcpp_job("sdcpp-model", InferenceTask::ImageGeneration, &bad_body)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("invalid request parameters"));
+    let job = runtime
+        .start_sdcpp_job("sdcpp-model", InferenceTask::ImageGeneration, &failed_body)
+        .await
+        .unwrap();
+    let poll = job.poll().await.unwrap();
+    let modelcruise_runtime::SdcppPoll::Failed { message } = poll else {
+        panic!("expected failed poll result");
+    };
+    assert_eq!(message, "generate_image returned empty results");
+    drop(job);
+
+    let workflow = json!({"1": {"class_type": "StubNode"}});
+    for (model, protocol) in [
+        ("sdcpp-model", Protocol::SdcppHttp),
+        ("openai-image-model", Protocol::OpenaiHttp),
+    ] {
+        let error = runtime
+            .start_comfyui_job(model, InferenceTask::ImageGeneration, &workflow)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, RuntimeError::TaskUnsupported { .. }),
+            "{protocol:?} {error:?}"
+        );
+    }
+    let body = json!({"prompt": "a lovely cat"});
+    let error = runtime
+        .start_sdcpp_job("comfy-image-model", InferenceTask::ImageGeneration, &body)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, RuntimeError::TaskUnsupported { .. }));
+    for model in ["sdcpp-model", "comfy-image-model"] {
+        let error = runtime
+            .infer(model, InferenceTask::ImageGeneration, &body)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, RuntimeError::TaskUnsupported { .. }));
+    }
+    let (response, guard) = runtime
+        .infer(
+            "openai-image-model",
+            InferenceTask::ImageGeneration,
+            &openai_body,
+        )
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(!guard.holds_permit());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        json!({"created": 1700000000, "data": [{"b64_json": "AAAA"}]})
+    );
+
+    runtime.unload("sdcpp-model").await.unwrap();
+    runtime.unload("comfy-image-model").await.unwrap();
+    runtime.unload("openai-image-model").await.unwrap();
+    assert!(process_gone(sdcpp_info.pid));
+    assert!(process_gone(comfy_info.pid));
+    assert!(process_gone(openai_info.pid));
 }

@@ -11,6 +11,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use modelcruise_core::engine::EngineDefinition;
 use modelcruise_core::engine::Protocol;
 use modelcruise_core::model::Task;
@@ -48,6 +50,7 @@ const IDLE_REAP_INTERVAL: Duration = Duration::from_millis(500);
 const COMFYUI_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const COMFYUI_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const COMFYUI_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const SDCPP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -422,6 +425,131 @@ impl ComfyuiJob {
                 format!("failed to cancel upstream ComfyUI job: {left}; {right}"),
             )),
             _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdcppArtifact {
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum SdcppPoll {
+    Pending { progress: Option<f64> },
+    Completed { files: Vec<SdcppArtifact> },
+    Failed { message: String },
+    Cancelled,
+}
+
+pub struct SdcppJob {
+    client: Client,
+    port: u16,
+    model: String,
+    job_id: String,
+    guard: InferenceGuard,
+}
+
+impl SdcppJob {
+    pub fn job_id(&self) -> &str {
+        &self.job_id
+    }
+
+    pub fn holds_permit(&self) -> bool {
+        self.guard.holds_permit()
+    }
+
+    pub async fn poll(&self) -> Result<SdcppPoll, RuntimeError> {
+        let mut url = sdcpp_url(&self.model, self.port, "/sdcpp/v1/jobs")?;
+        url.path_segments_mut()
+            .map_err(|_| upstream_error(&self.model, "invalid sd.cpp job id"))?
+            .push(&self.job_id);
+        let (status, bytes) = timeout(SDCPP_REQUEST_TIMEOUT, async {
+            let response = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(|error| upstream_error(&self.model, error.to_string()))?;
+            let status = response.status();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| upstream_error(&self.model, error.to_string()))?
+                .to_vec();
+            Ok::<_, RuntimeError>((status, bytes))
+        })
+        .await
+        .map_err(|_| upstream_error(&self.model, "request to sd.cpp job endpoint timed out"))??;
+        if !status.is_success() {
+            return Err(upstream_error(
+                &self.model,
+                format!(
+                    "sd.cpp job query failed with {}",
+                    http_detail(status, &bytes)
+                ),
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            upstream_error(&self.model, format!("invalid sd.cpp job response: {error}"))
+        })?;
+        let object = value.as_object().ok_or_else(|| {
+            upstream_error(&self.model, "invalid sd.cpp job response: expected object")
+        })?;
+        let status = object
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                upstream_error(&self.model, "invalid sd.cpp job response: missing status")
+            })?;
+        match status {
+            "queued" | "generating" => Ok(SdcppPoll::Pending {
+                progress: sdcpp_progress_hint(object.get("progress")),
+            }),
+            "completed" => Ok(SdcppPoll::Completed {
+                files: decode_sdcpp_result(&self.model, object.get("result"))?,
+            }),
+            "failed" => Ok(SdcppPoll::Failed {
+                message: sdcpp_error_message(object),
+            }),
+            "cancelled" => Ok(SdcppPoll::Cancelled),
+            other => Err(upstream_error(
+                &self.model,
+                format!("unknown sd.cpp job status `{other}`"),
+            )),
+        }
+    }
+
+    pub async fn cancel(&self) -> Result<(), RuntimeError> {
+        let mut url = sdcpp_url(&self.model, self.port, "/sdcpp/v1/jobs")?;
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| upstream_error(&self.model, "invalid sd.cpp job id"))?;
+            segments.push(&self.job_id).push("cancel");
+        }
+        let status = timeout(SDCPP_REQUEST_TIMEOUT, async {
+            let response = self
+                .client
+                .post(url)
+                .send()
+                .await
+                .map_err(|error| upstream_error(&self.model, error.to_string()))?;
+            Ok::<_, RuntimeError>(response.status())
+        })
+        .await
+        .map_err(|_| {
+            upstream_error(&self.model, "request to sd.cpp cancel endpoint timed out")
+        })??;
+        if status.is_success() || matches!(status.as_u16(), 404 | 409 | 410) {
+            Ok(())
+        } else {
+            Err(upstream_error(
+                &self.model,
+                format!("sd.cpp cancel failed with {status}"),
+            ))
         }
     }
 }
@@ -896,49 +1024,9 @@ impl Runtime {
         task: InferenceTask,
         workflow: &serde_json::Value,
     ) -> Result<ComfyuiJob, RuntimeError> {
-        let (service_port, permit, activity_guard) = {
-            let mut state = self.state.lock().await;
-            let Some(existing) = state.processes.get_mut(model) else {
-                return Err(RuntimeError::NotLoaded {
-                    model: model.to_string(),
-                });
-            };
-            if !entry_alive(existing) {
-                let dead = state.processes.remove(model);
-                drop(state);
-                if let Some(dead) = dead {
-                    stop_entry(dead).await;
-                }
-                return Err(RuntimeError::NotLoaded {
-                    model: model.to_string(),
-                });
-            }
-            let Some(entry) = state.processes.get_mut(model) else {
-                return Err(RuntimeError::NotLoaded {
-                    model: model.to_string(),
-                });
-            };
-            if entry_endpoint(entry, task).is_none() {
-                return Err(RuntimeError::TaskUnsupported {
-                    model: model.to_string(),
-                    task: task.as_str().to_string(),
-                });
-            }
-            let service_port = entry_service_port(entry);
-            let permit = match &entry.semaphore {
-                Some(semaphore) => match semaphore.clone().try_acquire_owned() {
-                    Ok(permit) => Some(permit),
-                    Err(_) => {
-                        return Err(RuntimeError::Busy {
-                            model: model.to_string(),
-                        });
-                    }
-                },
-                None => None,
-            };
-            let activity_guard = entry.activity.clone().enter();
-            (service_port, permit, activity_guard)
-        };
+        let (service_port, guard) = self
+            .acquire_generation_guard(model, Protocol::ComfyuiHttp, task)
+            .await?;
         if !workflow.is_object() {
             return Err(upstream_error(
                 model,
@@ -992,11 +1080,139 @@ impl Runtime {
             port: service_port,
             model: model.to_string(),
             prompt_id,
-            guard: InferenceGuard {
+            guard,
+        })
+    }
+
+    pub async fn start_sdcpp_job(
+        &self,
+        model: &str,
+        task: InferenceTask,
+        body: &serde_json::Value,
+    ) -> Result<SdcppJob, RuntimeError> {
+        let (service_port, guard) = self
+            .acquire_generation_guard(model, Protocol::SdcppHttp, task)
+            .await?;
+        if !body.is_object() {
+            return Err(upstream_error(model, "request body must be a JSON object"));
+        }
+        let endpoint = match task {
+            InferenceTask::ImageGeneration => "/sdcpp/v1/img_gen",
+            InferenceTask::VideoGeneration => "/sdcpp/v1/vid_gen",
+            _ => {
+                return Err(RuntimeError::TaskUnsupported {
+                    model: model.to_string(),
+                    task: task.as_str().to_string(),
+                });
+            }
+        };
+        let url = sdcpp_url(model, service_port, endpoint)?;
+        let (status, bytes) = timeout(SDCPP_REQUEST_TIMEOUT, async {
+            let response = self
+                .client
+                .post(url)
+                .json(body)
+                .send()
+                .await
+                .map_err(|error| upstream_error(model, error.to_string()))?;
+            let status = response.status();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| upstream_error(model, error.to_string()))?
+                .to_vec();
+            Ok::<_, RuntimeError>((status, bytes))
+        })
+        .await
+        .map_err(|_| upstream_error(model, format!("request to sd.cpp {endpoint} timed out")))??;
+        if !status.is_success() {
+            return Err(upstream_error(
+                model,
+                format!(
+                    "sd.cpp {endpoint} failed with {}",
+                    http_detail(status, &bytes)
+                ),
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            upstream_error(
+                model,
+                format!("invalid sd.cpp {endpoint} response: {error}"),
+            )
+        })?;
+        let job_id = value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                upstream_error(
+                    model,
+                    format!("sd.cpp {endpoint} response did not include an id"),
+                )
+            })?
+            .to_string();
+        Ok(SdcppJob {
+            client: self.client.clone(),
+            port: service_port,
+            model: model.to_string(),
+            job_id,
+            guard,
+        })
+    }
+
+    async fn acquire_generation_guard(
+        &self,
+        model: &str,
+        protocol: Protocol,
+        task: InferenceTask,
+    ) -> Result<(u16, InferenceGuard), RuntimeError> {
+        let mut state = self.state.lock().await;
+        let Some(existing) = state.processes.get_mut(model) else {
+            return Err(RuntimeError::NotLoaded {
+                model: model.to_string(),
+            });
+        };
+        if !entry_alive(existing) {
+            let dead = state.processes.remove(model);
+            drop(state);
+            if let Some(dead) = dead {
+                stop_entry(dead).await;
+            }
+            return Err(RuntimeError::NotLoaded {
+                model: model.to_string(),
+            });
+        }
+        let Some(entry) = state.processes.get_mut(model) else {
+            return Err(RuntimeError::NotLoaded {
+                model: model.to_string(),
+            });
+        };
+        if !entry_generation_supported(entry, protocol, task) {
+            return Err(RuntimeError::TaskUnsupported {
+                model: model.to_string(),
+                task: task.as_str().to_string(),
+            });
+        }
+        let service_port = entry_service_port(entry);
+        let permit = match &entry.semaphore {
+            Some(semaphore) => match semaphore.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return Err(RuntimeError::Busy {
+                        model: model.to_string(),
+                    });
+                }
+            },
+            None => None,
+        };
+        let activity_guard = entry.activity.clone().enter();
+        Ok((
+            service_port,
+            InferenceGuard {
                 permit,
                 _activity: activity_guard,
             },
-        })
+        ))
     }
 
     async fn infer_payload(
@@ -1452,8 +1668,8 @@ fn resolve_endpoint(protocol: Protocol, task: Task) -> Option<&'static str> {
         (Protocol::OpenaiHttp, Task::Rerank) => Some("/v1/rerank"),
         (Protocol::OpenaiHttp, Task::Tts) => Some("/v1/audio/speech"),
         (Protocol::OpenaiHttp, Task::Asr) => Some("/v1/audio/transcriptions"),
+        (Protocol::OpenaiHttp, Task::ImageGeneration) => Some("/v1/images/generations"),
         (Protocol::SystemoneHttp, Task::Decision) => Some("/v1/systemone"),
-        (Protocol::ComfyuiHttp, Task::ImageGeneration | Task::VideoGeneration) => Some("/prompt"),
         _ => None,
     }
 }
@@ -1468,6 +1684,11 @@ fn upstream_error(model: &str, message: impl Into<String>) -> RuntimeError {
 fn comfyui_url(model: &str, port: u16, path: &str) -> Result<Url, RuntimeError> {
     Url::parse(&format!("http://{HOST}:{port}{path}"))
         .map_err(|error| upstream_error(model, format!("invalid ComfyUI URL for {path}: {error}")))
+}
+
+fn sdcpp_url(model: &str, port: u16, path: &str) -> Result<Url, RuntimeError> {
+    Url::parse(&format!("http://{HOST}:{port}{path}"))
+        .map_err(|error| upstream_error(model, format!("invalid sd.cpp URL for {path}: {error}")))
 }
 
 fn http_detail(status: reqwest::StatusCode, body: &[u8]) -> String {
@@ -1532,6 +1753,155 @@ fn extract_comfyui_files(entry: &serde_json::Value) -> Vec<ComfyuiFile> {
     files
 }
 
+fn sdcpp_progress_hint(progress: Option<&serde_json::Value>) -> Option<f64> {
+    let object = progress?.as_object()?;
+    let stage = object.get("stage")?.as_str()?;
+    let progress = match stage {
+        "queued" | "waiting" => 0.02,
+        "preparing" | "conditioning" | "vae_encode" => 0.05,
+        "sampling" => {
+            let completed = object.get("completed").and_then(serde_json::Value::as_u64);
+            let total = object
+                .get("total")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|total| *total > 0);
+            match (completed, total) {
+                (Some(completed), Some(total)) => {
+                    0.1 + 0.7 * (completed.min(total) as f64 / total as f64)
+                }
+                _ => 0.25,
+            }
+        }
+        "vae_decode" | "audio_decode" | "upscaling" | "adetailer" => 0.9,
+        "encoding" => 0.95,
+        _ => return None,
+    };
+    Some(progress.clamp(0.0, 0.99))
+}
+
+fn sdcpp_error_message(object: &serde_json::Map<String, serde_json::Value>) -> String {
+    if let Some(error) = object.get("error") {
+        if let Some(message) = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .filter(|message| !message.is_empty())
+        {
+            return message.to_string();
+        }
+        if let Some(code) = error
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .filter(|code| !code.is_empty())
+        {
+            return code.to_string();
+        }
+        if let Some(text) = error.as_str().filter(|message| !message.is_empty()) {
+            return text.to_string();
+        }
+    }
+    "sd.cpp job failed".to_string()
+}
+
+fn sdcpp_media_format(
+    output_format: Option<&str>,
+    mime_type: Option<&str>,
+) -> (String, &'static str) {
+    let normalized = output_format
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let (fallback_type, fallback_extension) = match normalized.as_deref() {
+        Some("png") => ("image/png", "png"),
+        Some("jpg") => ("image/jpeg", "jpg"),
+        Some("jpeg") => ("image/jpeg", "jpeg"),
+        Some("webp") => ("image/webp", "webp"),
+        Some("mp4") => ("video/mp4", "mp4"),
+        Some("webm") => ("video/webm", "webm"),
+        Some("avi") => ("video/x-msvideo", "avi"),
+        _ => ("application/octet-stream", "bin"),
+    };
+    let content_type = mime_type
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback_type.to_string());
+    let extension = match normalized.as_deref() {
+        Some("png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm" | "avi") => fallback_extension,
+        _ => match content_type.as_str() {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "video/mp4" => "mp4",
+            "video/webm" => "webm",
+            "video/x-msvideo" => "avi",
+            _ => "bin",
+        },
+    };
+    (content_type, extension)
+}
+
+fn decode_sdcpp_result(
+    model: &str,
+    result: Option<&serde_json::Value>,
+) -> Result<Vec<SdcppArtifact>, RuntimeError> {
+    let result = result
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| upstream_error(model, "sd.cpp job completed without a result object"))?;
+    let output_format = result
+        .get("output_format")
+        .and_then(serde_json::Value::as_str);
+    if let Some(images) = result.get("images").and_then(serde_json::Value::as_array) {
+        if images.is_empty() {
+            return Err(upstream_error(
+                model,
+                "sd.cpp job completed without output files",
+            ));
+        }
+        let (content_type, extension) = sdcpp_media_format(output_format, None);
+        let mut files = Vec::with_capacity(images.len());
+        for (position, item) in images.iter().enumerate() {
+            let object = item.as_object().ok_or_else(|| {
+                upstream_error(model, "invalid sd.cpp image result: expected object")
+            })?;
+            let encoded = object
+                .get("b64_json")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    upstream_error(model, "invalid sd.cpp image result: missing b64_json")
+                })?;
+            let index = object
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(position as u64);
+            files.push(SdcppArtifact {
+                filename: format!("image-{index}.{extension}"),
+                content_type: content_type.clone(),
+                bytes: decode_sdcpp_base64(model, encoded)?,
+            });
+        }
+        return Ok(files);
+    }
+    if let Some(encoded) = result.get("b64_json").and_then(serde_json::Value::as_str) {
+        let mime_type = result.get("mime_type").and_then(serde_json::Value::as_str);
+        let (content_type, extension) = sdcpp_media_format(output_format, mime_type);
+        return Ok(vec![SdcppArtifact {
+            filename: format!("video-0.{extension}"),
+            content_type,
+            bytes: decode_sdcpp_base64(model, encoded)?,
+        }]);
+    }
+    Err(upstream_error(
+        model,
+        "sd.cpp job completed without output files",
+    ))
+}
+
+fn decode_sdcpp_base64(model: &str, encoded: &str) -> Result<Vec<u8>, RuntimeError> {
+    BASE64_STANDARD
+        .decode(encoded)
+        .map_err(|error| upstream_error(model, format!("invalid base64 in sd.cpp result: {error}")))
+}
+
 fn comfyui_error_message(entry: &serde_json::Value) -> String {
     if let Some(messages) = entry
         .pointer("/status/messages")
@@ -1569,6 +1939,21 @@ fn entry_endpoint(entry: &LoadedEntry, task: InferenceTask) -> Option<&'static s
         return None;
     }
     resolve_endpoint(entry.protocol, core_task)
+}
+
+fn entry_generation_supported(
+    entry: &LoadedEntry,
+    protocol: Protocol,
+    task: InferenceTask,
+) -> bool {
+    let core_task = task.core_task();
+    entry.protocol == protocol
+        && entry.tasks.contains(&core_task)
+        && protocol.supports(core_task)
+        && matches!(
+            task,
+            InferenceTask::ImageGeneration | InferenceTask::VideoGeneration
+        )
 }
 
 fn inference_url(port: u16, path: &str) -> String {
@@ -1628,6 +2013,10 @@ mod tests {
             "http://127.0.0.1:8080/v1/audio/transcriptions"
         );
         assert_eq!(
+            inference_url(8080, "/v1/images/generations"),
+            "http://127.0.0.1:8080/v1/images/generations"
+        );
+        assert_eq!(
             inference_url(8080, "/v1/systemone"),
             "http://127.0.0.1:8080/v1/systemone"
         );
@@ -1656,12 +2045,24 @@ mod tests {
             Some("/v1/audio/transcriptions")
         );
         assert_eq!(
+            resolve_endpoint(Protocol::OpenaiHttp, Task::ImageGeneration),
+            Some("/v1/images/generations")
+        );
+        assert_eq!(
             resolve_endpoint(Protocol::ComfyuiHttp, Task::ImageGeneration),
-            Some("/prompt")
+            None
         );
         assert_eq!(
             resolve_endpoint(Protocol::ComfyuiHttp, Task::VideoGeneration),
-            Some("/prompt")
+            None
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::SdcppHttp, Task::ImageGeneration),
+            None
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::SdcppHttp, Task::VideoGeneration),
+            None
         );
         assert_eq!(
             resolve_endpoint(Protocol::SystemoneHttp, Task::Decision),
@@ -1681,10 +2082,6 @@ mod tests {
         assert_eq!(resolve_endpoint(Protocol::SystemoneHttp, Task::Asr), None);
         assert_eq!(resolve_endpoint(Protocol::ComfyuiHttp, Task::Tts), None);
         assert_eq!(resolve_endpoint(Protocol::ComfyuiHttp, Task::Asr), None);
-        assert_eq!(
-            resolve_endpoint(Protocol::OpenaiHttp, Task::ImageGeneration),
-            None
-        );
         assert_eq!(
             resolve_endpoint(Protocol::OpenaiHttp, Task::VideoGeneration),
             None
