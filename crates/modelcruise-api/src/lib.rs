@@ -5,13 +5,13 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use futures_util::{StreamExt, stream};
 use modelcruise_app::{
-    AppError, DefinitionMode, InferenceResponse, InstalledPackage, ModelSummary, ProcessSummary,
-    Service, SourceEntry, SourceSummary, is_valid_identifier,
+    AppError, DefinitionMode, InferenceResponse, InstalledPackage, Job, JobStatus, ModelSummary,
+    ProcessSummary, Service, SourceEntry, SourceSummary, Task, is_valid_identifier,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,7 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/api/v1/models/{name}/load", post(load_model))
         .route("/api/v1/models/{name}/unload", post(unload_model))
         .route("/api/v1/ps", get(ps))
+        .route("/api/v1/prune", post(prune))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
@@ -55,6 +56,13 @@ pub fn router(service: Arc<Service>) -> Router {
         )
         .route("/v1/decisions", post(decisions))
         .route("/v1/systemone", post(decisions))
+        .route("/v1/images/generations", post(image_generations))
+        .route("/v1/videos/generations", post(video_generations))
+        .route("/v1/jobs", get(list_jobs))
+        .route("/v1/jobs/{id}", get(show_job))
+        .route("/v1/jobs/{id}/events", get(job_events))
+        .route("/v1/jobs/{id}/cancel", post(cancel_job))
+        .route("/v1/jobs/{id}/files/{index}", get(job_file))
         .route(
             "/api/v1/models/{name}",
             get(show_model).delete(delete_model),
@@ -487,6 +495,230 @@ async fn decisions(State(state): State<AppState>, body: Bytes) -> Result<Respons
     let (model, parsed) = parse_inference_body(&body)?;
     let inference = state.service.decide(&model, parsed).await?;
     inference_response(inference)
+}
+
+#[derive(Debug, Serialize)]
+struct GenerationResponse {
+    created: u64,
+    model: String,
+    job: String,
+    data: Vec<GenerationData>,
+}
+
+#[derive(Debug, Serialize)]
+struct GenerationData {
+    url: String,
+    filename: String,
+    content_type: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct JobsResponse {
+    jobs: Vec<Job>,
+}
+
+#[derive(Debug, Serialize)]
+struct PruneResponse {
+    removed: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PruneBody {
+    #[serde(default)]
+    older_than_secs: Option<u64>,
+}
+
+fn prefers_async_response(headers: &HeaderMap) -> bool {
+    headers.get_all("prefer").iter().any(|value| {
+        value.to_str().is_ok_and(|text| {
+            text.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("respond-async"))
+        })
+    })
+}
+
+fn accepted_job(job: &Job) -> Result<Response, ApiError> {
+    let mut response = json_response(StatusCode::ACCEPTED, job)?;
+    let location = HeaderValue::from_str(&format!("/v1/jobs/{}", job.id))
+        .map_err(|error| ApiError(AppError::Internal(error.to_string())))?;
+    response.headers_mut().insert(header::LOCATION, location);
+    Ok(response)
+}
+
+fn generation_response(job: &Job) -> Result<Response, ApiError> {
+    match job.status {
+        JobStatus::Completed => {
+            let data = job
+                .files
+                .iter()
+                .map(|file| GenerationData {
+                    url: file.url.clone(),
+                    filename: file.filename.clone(),
+                    content_type: file.content_type.clone(),
+                    size: file.size,
+                    sha256: file.sha256.clone(),
+                })
+                .collect();
+            json_response(
+                StatusCode::OK,
+                &GenerationResponse {
+                    created: job.created_at,
+                    model: job.model.clone(),
+                    job: job.id.clone(),
+                    data,
+                },
+            )
+        }
+        JobStatus::Failed => Err(ApiError(AppError::Upstream(
+            job.error
+                .clone()
+                .unwrap_or_else(|| format!("generation job `{}` failed", job.id)),
+        ))),
+        JobStatus::Cancelled => Err(ApiError(AppError::Conflict(format!(
+            "generation job `{}` was cancelled",
+            job.id
+        )))),
+        _ => Err(ApiError(AppError::Internal(format!(
+            "generation job `{}` did not reach a terminal state",
+            job.id
+        )))),
+    }
+}
+
+async fn image_generations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let (model, parsed) = parse_inference_body(&body)?;
+    let job = state
+        .service
+        .submit_generation(&model, Task::ImageGeneration, parsed)
+        .await?;
+    if prefers_async_response(&headers) {
+        return accepted_job(&job);
+    }
+    let finished = state.service.wait_job(&job.id).await?;
+    generation_response(&finished)
+}
+
+async fn video_generations(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let (model, parsed) = parse_inference_body(&body)?;
+    let job = state
+        .service
+        .submit_generation(&model, Task::VideoGeneration, parsed)
+        .await?;
+    accepted_job(&job)
+}
+
+async fn list_jobs(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let jobs = state.service.list_jobs()?;
+    json_response(StatusCode::OK, &JobsResponse { jobs })
+}
+
+async fn show_job(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let id = identifier_param(path, "job")?;
+    let job = state.service.show_job(&id)?;
+    json_response(StatusCode::OK, &job)
+}
+
+async fn cancel_job(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let id = identifier_param(path, "job")?;
+    let job = state.service.cancel_job(&id)?;
+    json_response(StatusCode::OK, &job)
+}
+
+fn safe_artifact_filename(filename: &str) -> String {
+    let sanitized: String = filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(128)
+        .collect();
+    if sanitized.is_empty() {
+        "artifact".to_string()
+    } else {
+        sanitized
+    }
+}
+
+async fn job_file(
+    State(state): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let path = path.map_err(|_| ApiError(AppError::NotFound("file not found".to_string())))?;
+    let Path((id, index)) = path;
+    if !is_valid_identifier(&id) {
+        return Err(ApiError(AppError::NotFound("job not found".to_string())));
+    }
+    let index = index
+        .parse::<u32>()
+        .map_err(|_| ApiError(AppError::NotFound("file not found".to_string())))?;
+    let download = state.service.job_file(&id, index)?;
+    let content_type = HeaderValue::from_str(&download.file.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let disposition = format!(
+        "inline; filename=\"{}\"",
+        safe_artifact_filename(&download.file.filename)
+    );
+    let mut response = Response::new(Body::from(download.bytes));
+    *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, content_type);
+    if let Ok(value) = HeaderValue::from_str(&disposition) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok(response)
+}
+
+async fn job_events(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let id = identifier_param(path, "job")?;
+    let subscription = state.service.job_subscription(&id)?;
+    let frames = stream::unfold(subscription, |mut subscription| async move {
+        let job = subscription.next().await?;
+        let data = serde_json::to_string(&job).ok()?;
+        let frame = Bytes::from(format!("data: {data}\n\n"));
+        Some((Ok::<_, std::io::Error>(frame), subscription))
+    });
+    let mut response = Response::new(Body::from_stream(frames));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(response)
+}
+
+async fn prune(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+    let parsed: PruneBody = parse_optional_json_body(&body)?;
+    let removed = state.service.prune_jobs(parsed.older_than_secs)?;
+    json_response(StatusCode::OK, &PruneResponse { removed })
 }
 
 fn parse_inference_body(body: &[u8]) -> Result<(String, serde_json::Value), ApiError> {
