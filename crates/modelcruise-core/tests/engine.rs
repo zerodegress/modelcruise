@@ -146,6 +146,7 @@ fn minimal_engine_uses_defaults() {
     assert_eq!(engine.lifecycle.shutdown_grace_secs, None);
     assert_eq!(engine.lifecycle.max_in_flight, None);
     assert_eq!(engine.lifecycle.idle_timeout_secs, None);
+    assert_eq!(engine.lifecycle.job_retention_secs, None);
     assert_eq!(engine.resources.gpu, None);
     assert_eq!(engine.resources.min_vram, None);
     assert_eq!(engine.template, None);
@@ -434,6 +435,27 @@ fn lifecycle_idle_timeout_secs_serialization_omits_none_and_writes_some() {
 }
 
 #[test]
+fn lifecycle_job_retention_secs_parses_and_validates() {
+    let engine = engine_with_tables("\n[lifecycle]\njob_retention_secs = 120\n").unwrap();
+    assert_eq!(engine.lifecycle.job_retention_secs, Some(120));
+    let issues = expect_issues(engine_with_tables(
+        "\n[lifecycle]\njob_retention_secs = 0\n",
+    ));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "lifecycle.job_retention_secs", "greater than 0");
+    let message = expect_parse_error(engine_with_tables(
+        "\n[lifecycle]\njob_retention_secs = -1\n",
+    ));
+    assert!(!message.is_empty());
+    let without = engine_with_tables("").unwrap();
+    let value = serde_json::to_value(&without.lifecycle).unwrap();
+    assert!(value.get("job_retention_secs").is_none());
+    let with = engine_with_tables("\n[lifecycle]\njob_retention_secs = 120\n").unwrap();
+    let value = serde_json::to_value(&with.lifecycle).unwrap();
+    assert_eq!(value["job_retention_secs"], serde_json::json!(120));
+}
+
+#[test]
 fn engine_resources_min_vram_is_validated() {
     let issues = expect_issues(engine_with_tables("\n[resources]\nmin_vram = \"  \"\n"));
     assert_eq!(issues.len(), 1);
@@ -623,8 +645,8 @@ fn protocol_supports_task_truth_table() {
         (Protocol::ComfyuiHttp, Task::Decision, false),
         (Protocol::ComfyuiHttp, Task::Tts, false),
         (Protocol::ComfyuiHttp, Task::Asr, false),
-        (Protocol::ComfyuiHttp, Task::ImageGeneration, false),
-        (Protocol::ComfyuiHttp, Task::VideoGeneration, false),
+        (Protocol::ComfyuiHttp, Task::ImageGeneration, true),
+        (Protocol::ComfyuiHttp, Task::VideoGeneration, true),
         (Protocol::Cli, Task::Chat, false),
         (Protocol::Cli, Task::Embedding, false),
         (Protocol::Cli, Task::Rerank, false),

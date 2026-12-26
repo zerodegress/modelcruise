@@ -42,6 +42,10 @@ impl Protocol {
                 Self::OpenaiHttp,
                 Task::Chat | Task::Embedding | Task::Rerank | Task::Tts | Task::Asr
             ) | (Self::SystemoneHttp, Task::Decision)
+                | (
+                    Self::ComfyuiHttp,
+                    Task::ImageGeneration | Task::VideoGeneration
+                )
         )
     }
 }
@@ -301,6 +305,8 @@ pub struct LifecycleConfig {
     pub max_in_flight: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_retention_secs: Option<u64>,
 }
 
 impl Validate for LifecycleConfig {
@@ -322,6 +328,10 @@ impl Validate for LifecycleConfig {
         if self.idle_timeout_secs == Some(0) {
             let message = "must be greater than 0";
             issues.push(ValidationIssue::new("idle_timeout_secs", message));
+        }
+        if self.job_retention_secs == Some(0) {
+            let message = "must be greater than 0";
+            issues.push(ValidationIssue::new("job_retention_secs", message));
         }
         issues
     }
