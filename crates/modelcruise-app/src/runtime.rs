@@ -15,6 +15,14 @@ use crate::catalog::Catalog;
 use crate::models::load_lock;
 use crate::{AppError, Service, is_valid_identifier};
 
+enum InferencePayload<'a> {
+    Json(&'a serde_json::Value),
+    Multipart {
+        content_type: &'a str,
+        body: &'a [u8],
+    },
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DriverLoadResponse {
     pub name: String,
@@ -147,7 +155,8 @@ impl Service {
         name: &str,
         body: serde_json::Value,
     ) -> Result<InferenceResponse, AppError> {
-        self.infer_task(name, Task::Chat, body).await
+        self.infer_task(name, Task::Chat, InferencePayload::Json(&body))
+            .await
     }
 
     pub async fn embed(
@@ -155,7 +164,8 @@ impl Service {
         name: &str,
         body: serde_json::Value,
     ) -> Result<InferenceResponse, AppError> {
-        self.infer_task(name, Task::Embedding, body).await
+        self.infer_task(name, Task::Embedding, InferencePayload::Json(&body))
+            .await
     }
 
     pub async fn rerank(
@@ -163,7 +173,31 @@ impl Service {
         name: &str,
         body: serde_json::Value,
     ) -> Result<InferenceResponse, AppError> {
-        self.infer_task(name, Task::Rerank, body).await
+        self.infer_task(name, Task::Rerank, InferencePayload::Json(&body))
+            .await
+    }
+
+    pub async fn tts(
+        &self,
+        name: &str,
+        body: serde_json::Value,
+    ) -> Result<InferenceResponse, AppError> {
+        self.infer_task(name, Task::Tts, InferencePayload::Json(&body))
+            .await
+    }
+
+    pub async fn asr(
+        &self,
+        name: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<InferenceResponse, AppError> {
+        self.infer_task(
+            name,
+            Task::Asr,
+            InferencePayload::Multipart { content_type, body },
+        )
+        .await
     }
 
     pub async fn decide(
@@ -171,14 +205,15 @@ impl Service {
         name: &str,
         body: serde_json::Value,
     ) -> Result<InferenceResponse, AppError> {
-        self.infer_task(name, Task::Decision, body).await
+        self.infer_task(name, Task::Decision, InferencePayload::Json(&body))
+            .await
     }
 
     async fn infer_task(
         &self,
         name: &str,
         task: Task,
-        body: serde_json::Value,
+        payload: InferencePayload<'_>,
     ) -> Result<InferenceResponse, AppError> {
         if !is_valid_identifier(name) {
             return Err(AppError::NotFound(format!("model `{name}` not found")));
@@ -210,6 +245,8 @@ impl Service {
             Task::Chat => InferenceTask::Chat,
             Task::Embedding => InferenceTask::Embedding,
             Task::Rerank => InferenceTask::Rerank,
+            Task::Tts => InferenceTask::Tts,
+            Task::Asr => InferenceTask::Asr,
             Task::Decision => InferenceTask::Decision,
             other => {
                 return Err(AppError::Invalid(format!(
@@ -219,16 +256,31 @@ impl Service {
             }
         };
         self.ensure_loaded(name).await?;
-        match self.runtime.infer(name, inference_task, &body).await {
+        match self.infer_payload(name, inference_task, &payload).await {
             Ok(response) => Ok(response),
             Err(RuntimeError::NotLoaded { .. }) => {
                 self.ensure_loaded(name).await?;
-                self.runtime
-                    .infer(name, inference_task, &body)
+                self.infer_payload(name, inference_task, &payload)
                     .await
                     .map_err(map_inference_error)
             }
             Err(error) => Err(map_inference_error(error)),
+        }
+    }
+
+    async fn infer_payload(
+        &self,
+        name: &str,
+        task: InferenceTask,
+        payload: &InferencePayload<'_>,
+    ) -> Result<InferenceResponse, RuntimeError> {
+        match payload {
+            InferencePayload::Json(body) => self.runtime.infer(name, task, body).await,
+            InferencePayload::Multipart { content_type, body } => {
+                self.runtime
+                    .infer_multipart(name, task, content_type, body)
+                    .await
+            }
         }
     }
 

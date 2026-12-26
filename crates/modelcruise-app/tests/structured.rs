@@ -151,12 +151,21 @@ async fn pull_rejects_task_and_protocol_mismatches() {
     write_engine(
         &registry,
         "systemone-chat",
-        &engine_with_tasks("systemone-chat", &["chat", "decision"], "systemone-http"),
+        &engine_with_tasks(
+            "systemone-chat",
+            &["chat", "decision", "tts", "asr"],
+            "systemone-http",
+        ),
     );
     write_engine(
         &registry,
         "embed-engine",
         &engine_with_tasks("embed-engine", &["chat", "embedding"], "openai-http"),
+    );
+    write_engine(
+        &registry,
+        "speech-engine",
+        &engine_with_tasks("speech-engine", &["tts", "asr"], "openai-http"),
     );
     write_package(
         &registry,
@@ -214,6 +223,20 @@ async fn pull_rejects_task_and_protocol_mismatches() {
             "artifacts/unused.tar.gz",
         ),
     );
+    write_package(
+        &registry,
+        "engine",
+        "speech-pkg",
+        "0.1.0",
+        &package_toml(
+            "speech-pkg",
+            "0.1.0",
+            "cpu",
+            "speech-engine",
+            "b100",
+            "artifacts/unused.tar.gz",
+        ),
+    );
     let weights = base.join("weights.gguf");
     write_file(&weights, b"task-weights");
     let source = file_source_block(&weights);
@@ -236,6 +259,26 @@ async fn pull_rejects_task_and_protocol_mismatches() {
         &registry,
         "pull-chat-systemone",
         &task_model_toml("pull-chat-systemone", &["chat"], "systemone-chat", &source),
+    );
+    write_model(
+        &registry,
+        "pull-tts-systemone",
+        &task_model_toml("pull-tts-systemone", &["tts"], "systemone-chat", &source),
+    );
+    write_model(
+        &registry,
+        "pull-asr-chat-only",
+        &task_model_toml("pull-asr-chat-only", &["asr"], "chat-only", &source),
+    );
+    write_model(
+        &registry,
+        "pull-valid-tts",
+        &task_model_toml("pull-valid-tts", &["tts"], "speech-engine", &source),
+    );
+    write_model(
+        &registry,
+        "pull-valid-asr",
+        &task_model_toml("pull-valid-asr", &["asr"], "speech-engine", &source),
     );
     write_model(
         &registry,
@@ -270,6 +313,22 @@ async fn pull_rejects_task_and_protocol_mismatches() {
     let stream_message = expect_stream_conflict(&service, "pull-chat-systemone").await;
     assert!(stream_message.contains("protocol `systemone-http` does not support task `chat`"));
 
+    let message = expect_pull_conflict(&service, "pull-tts-systemone").await;
+    assert!(
+        message.contains(
+            "engine `systemone-chat` protocol `systemone-http` does not support task `tts`"
+        )
+    );
+    let stream_message = expect_stream_conflict(&service, "pull-tts-systemone").await;
+    assert!(stream_message.contains("protocol `systemone-http` does not support task `tts`"));
+
+    let message = expect_pull_conflict(&service, "pull-asr-chat-only").await;
+    assert!(
+        message.contains(
+            "model `pull-asr-chat-only` task `asr` is not supported by engine `chat-only`"
+        )
+    );
+
     let plan = service
         .pull_dry_run("pull-valid-embed", DefinitionMode::Catalog)
         .await
@@ -278,6 +337,17 @@ async fn pull_rejects_task_and_protocol_mismatches() {
     assert_eq!(plan.engine.engine, "embed-engine");
     assert_eq!(plan.engine.package, "embed-pkg");
     assert_eq!(plan.engine.variant, "cpu");
+
+    for name in ["pull-valid-tts", "pull-valid-asr"] {
+        let plan = service
+            .pull_dry_run(name, DefinitionMode::Catalog)
+            .await
+            .unwrap();
+        assert_eq!(plan.model, name);
+        assert_eq!(plan.engine.engine, "speech-engine");
+        assert_eq!(plan.engine.package, "speech-pkg");
+        assert_eq!(plan.engine.variant, "cpu");
+    }
 }
 
 #[tokio::test]
@@ -300,12 +370,20 @@ async fn load_rejects_task_and_protocol_mismatches() {
     write_engine(
         &registry,
         "systemone-chat",
-        &engine_with_tasks("systemone-chat", &["chat", "decision"], "systemone-http"),
+        &engine_with_tasks(
+            "systemone-chat",
+            &["chat", "decision", "tts", "asr"],
+            "systemone-http",
+        ),
     );
     write_engine(
         &registry,
         "comfy",
-        &engine_with_tasks("comfy", &["chat", "image_generation"], "comfyui-http"),
+        &engine_with_tasks(
+            "comfy",
+            &["chat", "image_generation", "tts", "asr"],
+            "comfyui-http",
+        ),
     );
     let engine_digest_hex = sha256_hex(b"task-engine-package");
     preseed_engine(
@@ -339,6 +417,19 @@ async fn load_rejects_task_and_protocol_mismatches() {
 
     write_task_load_model(
         &home,
+        "model-task-tts",
+        &["tts"],
+        "chat-only",
+        &package_digest,
+    );
+    let message = expect_load_conflict(&service, "model-task-tts").await;
+    assert!(
+        message
+            .contains("model `model-task-tts` task `tts` is not supported by engine `chat-only`")
+    );
+
+    write_task_load_model(
+        &home,
         "model-protocol-decision",
         &["decision"],
         "openai-decision",
@@ -361,6 +452,26 @@ async fn load_rejects_task_and_protocol_mismatches() {
 
     write_task_load_model(
         &home,
+        "model-protocol-systemone-tts",
+        &["tts"],
+        "systemone-chat",
+        &package_digest,
+    );
+    let message = expect_load_conflict(&service, "model-protocol-systemone-tts").await;
+    assert!(message.contains("protocol `systemone-http` does not support task `tts`"));
+
+    write_task_load_model(
+        &home,
+        "model-protocol-systemone-asr",
+        &["asr"],
+        "systemone-chat",
+        &package_digest,
+    );
+    let message = expect_load_conflict(&service, "model-protocol-systemone-asr").await;
+    assert!(message.contains("protocol `systemone-http` does not support task `asr`"));
+
+    write_task_load_model(
+        &home,
         "model-protocol-comfy-chat",
         &["chat"],
         "comfy",
@@ -378,6 +489,26 @@ async fn load_rejects_task_and_protocol_mismatches() {
     );
     let message = expect_load_conflict(&service, "model-protocol-comfy-image").await;
     assert!(message.contains("protocol `comfyui-http` does not support task `image_generation`"));
+
+    write_task_load_model(
+        &home,
+        "model-protocol-comfy-tts",
+        &["tts"],
+        "comfy",
+        &package_digest,
+    );
+    let message = expect_load_conflict(&service, "model-protocol-comfy-tts").await;
+    assert!(message.contains("protocol `comfyui-http` does not support task `tts`"));
+
+    write_task_load_model(
+        &home,
+        "model-protocol-comfy-asr",
+        &["asr"],
+        "comfy",
+        &package_digest,
+    );
+    let message = expect_load_conflict(&service, "model-protocol-comfy-asr").await;
+    assert!(message.contains("protocol `comfyui-http` does not support task `asr`"));
 }
 
 #[tokio::test]
@@ -397,6 +528,10 @@ async fn inference_methods_require_model_task() {
     write_file(
         &home.join("models/embedding-model/model.toml"),
         task_model_toml("embedding-model", &["embedding"], "llama.cpp", source).as_bytes(),
+    );
+    write_file(
+        &home.join("models/audio-model/model.toml"),
+        task_model_toml("audio-model", &["tts", "asr"], "llama.cpp", source).as_bytes(),
     );
 
     let body = json!({"model": "chat-model"});
@@ -421,6 +556,23 @@ async fn inference_methods_require_model_task() {
         message,
         "model `chat-model` does not support task `decision`"
     );
+    let message = expect_invalid(
+        service.tts("chat-model", body.clone()).await,
+        "tts chat-model",
+    );
+    assert_eq!(message, "model `chat-model` does not support task `tts`");
+    let message = expect_invalid(
+        service
+            .asr("chat-model", "multipart/form-data; boundary=x", b"body")
+            .await,
+        "asr chat-model",
+    );
+    assert_eq!(message, "model `chat-model` does not support task `asr`");
+    let message = expect_invalid(
+        service.chat("audio-model", body.clone()).await,
+        "chat audio-model",
+    );
+    assert_eq!(message, "model `audio-model` does not support task `chat`");
 
     let message = expect_invalid(
         service.chat("embedding-model", body.clone()).await,
@@ -442,6 +594,30 @@ async fn inference_methods_require_model_task() {
     );
     assert!(message.contains("model `embedding-model` is not installed"));
     let message = expect_not_found(
+        service.tts("audio-model", body.clone()).await,
+        "tts audio-model",
+    );
+    assert!(message.contains("model `audio-model` is not installed"));
+    let message = expect_not_found(
+        service
+            .asr("audio-model", "multipart/form-data; boundary=x", b"body")
+            .await,
+        "asr audio-model",
+    );
+    assert!(message.contains("model `audio-model` is not installed"));
+    let message = expect_not_found(
+        service.tts("missing-model", body.clone()).await,
+        "tts missing-model",
+    );
+    assert!(message.contains("model `missing-model` is not installed"));
+    let message = expect_not_found(
+        service
+            .asr("missing-model", "multipart/form-data; boundary=x", b"body")
+            .await,
+        "asr missing-model",
+    );
+    assert!(message.contains("model `missing-model` is not installed"));
+    let message = expect_not_found(
         service.embed("missing-model", body.clone()).await,
         "embed missing-model",
     );
@@ -454,6 +630,15 @@ async fn inference_methods_require_model_task() {
     let message = expect_not_found(service.embed("Bad", body.clone()).await, "embed Bad");
     assert_eq!(message, "model `Bad` not found");
     let message = expect_not_found(service.chat("Bad", body.clone()).await, "chat Bad");
+    assert_eq!(message, "model `Bad` not found");
+    let message = expect_not_found(service.tts("Bad", body.clone()).await, "tts Bad");
+    assert_eq!(message, "model `Bad` not found");
+    let message = expect_not_found(
+        service
+            .asr("Bad", "multipart/form-data; boundary=x", b"body")
+            .await,
+        "asr Bad",
+    );
     assert_eq!(message, "model `Bad` not found");
     let message = expect_not_found(
         service.rerank("missing-model", body).await,
