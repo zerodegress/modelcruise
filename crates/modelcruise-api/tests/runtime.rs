@@ -219,6 +219,92 @@ fn handle(mut stream: TcpStream, alias: &str, state: &StubState) -> std::io::Res
         write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
         return Ok(());
     }
+    if method == "POST" && path == "/v1/images/generations" {
+        let text = String::from_utf8_lossy(&body);
+        if !text.contains("\"prompt\"") || !text.contains(alias) {
+            write_response(&mut stream, 400, "application/json", b"{\"error\":\"invalid image request\"}")?;
+            return Ok(());
+        }
+        let payload = "{\"created\":1700000000,\"output_format\":\"png\",\"data\":[{\"b64_json\":\"c2QtaW1hZ2UtYnl0ZXM\"}]}";
+        write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
+        return Ok(());
+    }
+    if method == "POST" && (path == "/sdcpp/v1/img_gen" || path == "/sdcpp/v1/vid_gen") {
+        let text = String::from_utf8_lossy(&body);
+        if !text.contains("\"prompt\"") || text.contains("\"model\"") {
+            write_response(&mut stream, 400, "application/json", b"{\"error\":\"invalid native request\"}")?;
+            return Ok(());
+        }
+        let (kind, prefix) = if path == "/sdcpp/v1/img_gen" {
+            ("img_gen", "img")
+        } else {
+            ("vid_gen", "vid")
+        };
+        let number = state.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let job_id = format!("{prefix}-{alias}-{number}");
+        let payload = format!(
+            "{{\"id\":\"{}\",\"kind\":\"{}\",\"status\":\"queued\",\"created\":1700000000000,\"poll_url\":\"/sdcpp/v1/jobs/{}\"}}",
+            escape_json(&job_id),
+            kind,
+            escape_json(&job_id)
+        );
+        write_response(&mut stream, 202, "application/json", payload.as_bytes())?;
+        return Ok(());
+    }
+    if method == "GET" && path.starts_with("/sdcpp/v1/jobs/") {
+        let job_id = path.trim_start_matches("/sdcpp/v1/jobs/").to_string();
+        let count = {
+            let mut polls = state.polls.lock().unwrap();
+            let entry = polls.entry(job_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let video = job_id.starts_with("vid-");
+        let kind = if video { "vid_gen" } else { "img_gen" };
+        let required = if video { 4 } else { 2 };
+        if count < required {
+            let payload = format!(
+                "{{\"id\":\"{}\",\"kind\":\"{}\",\"status\":\"generating\",\"progress\":{{\"stage\":\"sampling\",\"completed\":1,\"total\":2}}}}",
+                escape_json(&job_id),
+                kind
+            );
+            write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
+            return Ok(());
+        }
+        if alias.contains("fail-sdcpp") {
+            let payload = format!(
+                "{{\"id\":\"{}\",\"kind\":\"{}\",\"status\":\"failed\",\"error\":{{\"code\":\"generation_failed\",\"message\":\"sd.cpp generation failed\"}}}}",
+                escape_json(&job_id),
+                kind
+            );
+            write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
+            return Ok(());
+        }
+        let payload = if video {
+            format!(
+                "{{\"id\":\"{}\",\"kind\":\"vid_gen\",\"status\":\"completed\",\"result\":{{\"output_format\":\"webm\",\"mime_type\":\"video/webm\",\"b64_json\":\"c2QtdmlkZW8tYnl0ZXM=\",\"fps\":16,\"frame_count\":33}}}}",
+                escape_json(&job_id)
+            )
+        } else {
+            format!(
+                "{{\"id\":\"{}\",\"kind\":\"img_gen\",\"status\":\"completed\",\"result\":{{\"output_format\":\"png\",\"images\":[{{\"index\":0,\"b64_json\":\"c2QtaW1hZ2UtYnl0ZXM=\"}}]}}}}",
+                escape_json(&job_id)
+            )
+        };
+        write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
+        return Ok(());
+    }
+    if method == "POST" && path.starts_with("/sdcpp/v1/jobs/") && path.ends_with("/cancel") {
+        let job_id = path
+            .trim_start_matches("/sdcpp/v1/jobs/")
+            .trim_end_matches("/cancel");
+        let payload = format!(
+            "{{\"id\":\"{}\",\"status\":\"cancelled\"}}",
+            escape_json(job_id)
+        );
+        write_response(&mut stream, 200, "application/json", payload.as_bytes())?;
+        return Ok(());
+    }
     write_response(&mut stream, 404, "application/json", b"{\"error\":\"not found\"}")?;
     Ok(())
 }
@@ -311,7 +397,12 @@ fn write_response(
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
         404 => "Not Found",
+        409 => "Conflict",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
         _ => "OK",
     };
     let head = format!(
@@ -345,6 +436,7 @@ fn write_sse(stream: &mut TcpStream) -> std::io::Result<()> {
 const RUNTIME_PACKAGE_TOML: &str = "schema = 1\nkind = \"engine\"\nname = \"llama-cpp-cpu\"\nversion = \"0.1.0\"\nvariant = \"cpu\"\nentrypoint = \"bin/llama-server\"\nprovides = [{ engine = \"llama.cpp\", version = \"b7000\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/unused.tar.gz\"\n";
 const SYSTEMONE_PACKAGE_TOML: &str = "schema = 1\nkind = \"engine\"\nname = \"systemone-pkg\"\nversion = \"0.2.0\"\nvariant = \"cpu\"\nentrypoint = \"bin/llama-server\"\nprovides = [{ engine = \"systemone\", version = \"b9000\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/unused.tar.gz\"\n";
 const COMFYUI_PACKAGE_TOML: &str = "schema = 1\nkind = \"engine\"\nname = \"comfyui-pkg\"\nversion = \"0.3.0\"\nvariant = \"cpu\"\nentrypoint = \"bin/llama-server\"\nprovides = [{ engine = \"comfyui\", version = \"b9500\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/unused.tar.gz\"\n";
+const SDCPP_PACKAGE_TOML: &str = "schema = 1\nkind = \"engine\"\nname = \"sdcpp-pkg\"\nversion = \"0.4.0\"\nvariant = \"cpu\"\nentrypoint = \"bin/llama-server\"\nprovides = [{ engine = \"sdcpp\", version = \"b9600\" }]\n\n[source]\nkind = \"local\"\npath = \"artifacts/unused.tar.gz\"\n";
 
 fn write_file(path: &Path, content: &[u8]) {
     if let Some(parent) = path.parent() {
@@ -397,7 +489,7 @@ fn setup_runtime_registry_with(temp: &TempDir, extra_lifecycle: &str) -> PathBuf
         b"schema = 1\nname = \"fixtures\"\ndescription = \"Runtime test registry\"\n",
     );
     let engine_toml = format!(
-        "schema = 1\nname = \"llama.cpp\"\ndescription = \"Stub llama.cpp engine\"\ntasks = [\"chat\", \"embedding\", \"rerank\", \"tts\", \"asr\"]\nprotocol = \"openai-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n{extra_lifecycle}",
+        "schema = 1\nname = \"llama.cpp\"\ndescription = \"Stub llama.cpp engine\"\ntasks = [\"chat\", \"embedding\", \"rerank\", \"tts\", \"asr\", \"image_generation\"]\nprotocol = \"openai-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n{extra_lifecycle}",
         stub.to_string_lossy()
     );
     write_file(
@@ -420,6 +512,14 @@ fn setup_runtime_registry_with(temp: &TempDir, extra_lifecycle: &str) -> PathBuf
         &registry.join("engines/comfyui/engine.toml"),
         comfyui_toml.as_bytes(),
     );
+    let sdcpp_toml = format!(
+        "schema = 1\nname = \"sdcpp\"\ndescription = \"Stub sd.cpp engine\"\ntasks = [\"image_generation\", \"video_generation\"]\nprotocol = \"sdcpp-http\"\nversion_scheme = \"llama-build\"\n\n[exec]\ncommand = [\"{}\", \"--host\", \"{{host}}\", \"--port\", \"{{port}}\", \"--alias\", \"{{model.name}}\"]\n\n[lifecycle]\nready_path = \"/health\"\nready_timeout_secs = 10\nshutdown_grace_secs = 3\n",
+        stub.to_string_lossy()
+    );
+    write_file(
+        &registry.join("engines/sdcpp/engine.toml"),
+        sdcpp_toml.as_bytes(),
+    );
     write_file(
         &registry.join("packages/engine/llama-cpp-cpu/0.1.0.toml"),
         RUNTIME_PACKAGE_TOML.as_bytes(),
@@ -431,6 +531,10 @@ fn setup_runtime_registry_with(temp: &TempDir, extra_lifecycle: &str) -> PathBuf
     write_file(
         &registry.join("packages/engine/comfyui-pkg/0.3.0.toml"),
         COMFYUI_PACKAGE_TOML.as_bytes(),
+    );
+    write_file(
+        &registry.join("packages/engine/sdcpp-pkg/0.4.0.toml"),
+        SDCPP_PACKAGE_TOML.as_bytes(),
     );
     let weights = base.join("stub-model.gguf");
     write_file(&weights, b"stub-model-weights");
@@ -450,6 +554,12 @@ fn setup_runtime_registry_with(temp: &TempDir, extra_lifecycle: &str) -> PathBuf
     write_model_entry("tts-model", "\"tts\"", "llama.cpp", ">=b7000");
     write_model_entry("asr-model", "\"asr\"", "llama.cpp", ">=b7000");
     write_model_entry(
+        "openai-image-model",
+        "\"image_generation\"",
+        "llama.cpp",
+        ">=b7000",
+    );
+    write_model_entry(
         "multi-model",
         "\"chat\", \"embedding\"",
         "llama.cpp",
@@ -464,6 +574,24 @@ fn setup_runtime_registry_with(temp: &TempDir, extra_lifecycle: &str) -> PathBuf
         "comfyui",
         ">=b9500",
     );
+    write_model_entry(
+        "sdcpp-image-model",
+        "\"image_generation\"",
+        "sdcpp",
+        ">=b9600",
+    );
+    write_model_entry(
+        "sdcpp-video-model",
+        "\"video_generation\"",
+        "sdcpp",
+        ">=b9600",
+    );
+    write_model_entry(
+        "fail-sdcpp-model",
+        "\"image_generation\"",
+        "sdcpp",
+        ">=b9600",
+    );
     registry
 }
 
@@ -475,6 +603,7 @@ fn preseed_runtime_engine(home: &Path) {
     preseed_engine_record(home, "llama-cpp-cpu", "0.1.0", &[("llama.cpp", "b7000")]);
     preseed_engine_record(home, "systemone-pkg", "0.2.0", &[("systemone", "b9000")]);
     preseed_engine_record(home, "comfyui-pkg", "0.3.0", &[("comfyui", "b9500")]);
+    preseed_engine_record(home, "sdcpp-pkg", "0.4.0", &[("sdcpp", "b9600")]);
 }
 
 fn preseed_engine_record(home: &Path, name: &str, version: &str, provides: &[(&str, &str)]) {
@@ -1440,98 +1569,99 @@ async fn idle_timeout_unloads_model_and_next_request_reloads_it() {
 }
 
 #[tokio::test]
-async fn image_generation_sync_and_async_flows() {
+async fn openai_image_generation_forwards_to_upstream() {
     let temp = tempfile::tempdir().expect("create tempdir");
     let app = open_runtime_app(temp);
-    pull_model(&app, "image-model").await;
+    pull_model(&app, "openai-image-model").await;
     let body = json!({
-        "model": "image-model",
-        "workflow": {"1": {"class_type": "StubNode", "inputs": {}}},
+        "model": "openai-image-model",
+        "prompt": "a lovely cat",
+        "size": "512x512",
     });
 
     let response = app.post_json("/v1/images/generations", body.clone()).await;
     assert_eq!(response.status, StatusCode::OK);
-    let decoded = response.json();
-    assert!(decoded["created"].as_u64().is_some());
-    assert_eq!(decoded["model"], "image-model");
-    let job_id = decoded["job"].as_str().expect("job id").to_string();
-    let data = decoded["data"].as_array().expect("generation data");
-    assert_eq!(data.len(), 1);
-    assert_eq!(data[0]["url"], format!("/v1/jobs/{job_id}/files/0"));
-    assert_eq!(data[0]["filename"], "image.png");
-    assert_eq!(data[0]["content_type"], "image/png");
-    assert_eq!(data[0]["size"], 21);
-    assert_eq!(data[0]["sha256"].as_str().expect("sha256").len(), 64);
-
-    let file_uri = data[0]["url"].as_str().expect("file url").to_string();
-    let response = app.get(&file_uri).await;
-    assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(response.content_type(), Some("image/png"));
-    let disposition = response
-        .headers
-        .get(header::CONTENT_DISPOSITION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    assert!(disposition.contains("filename=\"image.png\""));
-    assert_eq!(response.body, b"PNG-image-image-model");
+    assert_eq!(response.content_type(), Some("application/json"));
+    assert_eq!(
+        response.json(),
+        json!({
+            "created": 1700000000_u64,
+            "output_format": "png",
+            "data": [{"b64_json": "c2QtaW1hZ2UtYnl0ZXM"}]
+        })
+    );
 
     let encoded = serde_json::to_vec(&body).expect("encode request");
     let response = app
         .post_with_headers(
             "/v1/images/generations",
-            &[("prefer", "wait=5, Respond-Async")],
+            &[("prefer", "respond-async")],
             Body::from(encoded),
         )
         .await;
-    assert_eq!(response.status, StatusCode::ACCEPTED);
-    let accepted = response.json();
-    let async_id = accepted["id"].as_str().expect("async job id").to_string();
-    assert_eq!(accepted["model"], "image-model");
-    assert_eq!(accepted["task"], "image_generation");
-    let location = response
-        .headers
-        .get(header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    assert_eq!(location, format!("/v1/jobs/{async_id}"));
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(response.headers.get(header::LOCATION).is_none());
+    assert_eq!(
+        response.json()["data"][0]["b64_json"],
+        "c2QtaW1hZ2UtYnl0ZXM"
+    );
 
-    let events = app.get(&format!("/v1/jobs/{async_id}/events")).await;
-    assert_eq!(events.status, StatusCode::OK);
-    assert_eq!(events.content_type(), Some("text/event-stream"));
-    let frames = sse_jobs(&events.body);
-    let last = frames.last().expect("SSE frames");
-    assert_eq!(last["id"], async_id);
-    assert_eq!(last["status"], "completed");
-    assert_eq!(last["progress"], 1.0);
-    assert_eq!(last["files"].as_array().expect("files").len(), 1);
+    let response = app
+        .post_json(
+            "/v1/images/generations",
+            json!({"model": "openai-image-model", "size": "512x512"}),
+        )
+        .await;
+    let message = response.assert_error(StatusCode::BAD_REQUEST);
+    assert!(message.contains("invalid image request"));
 
     let response = app.get("/v1/jobs").await;
     assert_eq!(response.status, StatusCode::OK);
-    let jobs = response.json();
-    let listed = jobs["jobs"].as_array().expect("jobs array");
-    assert_eq!(listed.len(), 2);
-    let ids: Vec<&str> = listed.iter().filter_map(|job| job["id"].as_str()).collect();
-    assert!(ids.contains(&job_id.as_str()));
-    assert!(ids.contains(&async_id.as_str()));
+    assert_eq!(response.json(), json!({"jobs": []}));
 
-    let response = app.get(&format!("/v1/jobs/{job_id}")).await;
-    assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(response.json()["status"], "completed");
+    pull_model(&app, "image-model").await;
+    let response = app
+        .post_json(
+            "/v1/images/generations",
+            json!({"model": "image-model", "prompt": "a lovely cat"}),
+        )
+        .await;
+    let message = response.assert_error(StatusCode::CONFLICT);
+    assert!(message.contains("task `image_generation` is not supported for model `image-model`"));
 
     let response = app
-        .post(&format!("/v1/jobs/{job_id}/cancel"), Body::empty())
+        .post_json(
+            "/v1/comfyui/images/generations",
+            json!({
+                "model": "openai-image-model",
+                "workflow": {"1": {"class_type": "StubNode", "inputs": {}}},
+            }),
+        )
         .await;
-    assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(response.json()["status"], "completed");
+    let message = response.assert_error(StatusCode::CONFLICT);
+    assert!(message.contains("cannot run ComfyUI workflow jobs"));
+
+    let response = app
+        .post_json(
+            "/v1/sdcpp/images/generations",
+            json!({"model": "openai-image-model", "prompt": "a lovely cat"}),
+        )
+        .await;
+    let message = response.assert_error(StatusCode::CONFLICT);
+    assert!(message.contains("cannot run sd.cpp native jobs"));
 
     let response = app
         .post("/api/v1/models/image-model/unload", Body::empty())
         .await;
     assert_eq!(response.status, StatusCode::OK);
+    let response = app
+        .post("/api/v1/models/openai-image-model/unload", Body::empty())
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
 }
 
 #[tokio::test]
-async fn video_generation_reports_progress_and_cancels() {
+async fn comfyui_video_generation_reports_progress_and_cancels() {
     let temp = tempfile::tempdir().expect("create tempdir");
     let app = open_runtime_app(temp);
     pull_model(&app, "video-model").await;
@@ -1540,7 +1670,9 @@ async fn video_generation_reports_progress_and_cancels() {
         "workflow": {"1": {"class_type": "StubNode", "inputs": {}}},
     });
 
-    let response = app.post_json("/v1/videos/generations", body.clone()).await;
+    let response = app
+        .post_json("/v1/comfyui/videos/generations", body.clone())
+        .await;
     assert_eq!(response.status, StatusCode::ACCEPTED);
     let accepted = response.json();
     let job_id = accepted["id"].as_str().expect("video job id").to_string();
@@ -1591,7 +1723,7 @@ async fn video_generation_reports_progress_and_cancels() {
     assert!(disposition.contains("filename=\"clip.mp4\""));
     assert_eq!(response.body, b"MP4-clip-video-model");
 
-    let response = app.post_json("/v1/videos/generations", body).await;
+    let response = app.post_json("/v1/comfyui/videos/generations", body).await;
     assert_eq!(response.status, StatusCode::ACCEPTED);
     let cancel_id = response.json()["id"].as_str().expect("job id").to_string();
     let response = app
@@ -1620,21 +1752,45 @@ async fn video_generation_reports_progress_and_cancels() {
 }
 
 #[tokio::test]
-async fn failed_video_or_image_job_maps_to_upstream_error() {
+async fn failed_comfyui_job_is_reported_through_job_state() {
     let temp = tempfile::tempdir().expect("create tempdir");
     let app = open_runtime_app(temp);
     pull_model(&app, "fail-image-model").await;
     let response = app
         .post_json(
-            "/v1/images/generations",
+            "/v1/comfyui/images/generations",
             json!({
                 "model": "fail-image-model",
                 "workflow": {"1": {"class_type": "StubNode"}},
             }),
         )
         .await;
-    let message = response.assert_error(StatusCode::BAD_GATEWAY);
-    assert!(message.contains("prompt failed"));
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    let job_id = response.json()["id"].as_str().expect("job id").to_string();
+
+    let events = app.get(&format!("/v1/jobs/{job_id}/events")).await;
+    assert_eq!(events.status, StatusCode::OK);
+    assert_eq!(events.content_type(), Some("text/event-stream"));
+    let frames = sse_jobs(&events.body);
+    let last = frames.last().expect("final SSE frame");
+    assert_eq!(last["id"], job_id);
+    assert_eq!(last["status"], "failed");
+    assert!(
+        last["error"]
+            .as_str()
+            .expect("error message")
+            .contains("prompt failed")
+    );
+
+    let response = app.get(&format!("/v1/jobs/{job_id}")).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json()["status"], "failed");
+    assert!(
+        response.json()["error"]
+            .as_str()
+            .expect("job error")
+            .contains("prompt failed")
+    );
 
     let response = app.get("/v1/jobs").await;
     assert_eq!(response.status, StatusCode::OK);
@@ -1643,7 +1799,7 @@ async fn failed_video_or_image_job_maps_to_upstream_error() {
         .as_array()
         .expect("jobs")
         .iter()
-        .find(|job| job["model"] == "fail-image-model")
+        .find(|job| job["id"] == job_id)
         .expect("failed job listed");
     assert_eq!(job["status"], "failed");
     assert!(
@@ -1666,7 +1822,7 @@ async fn generation_validation_errors_and_job_pruning() {
 
     let response = app
         .post_json(
-            "/v1/images/generations",
+            "/v1/comfyui/images/generations",
             json!({"model": "image-model", "workflow": {}}),
         )
         .await;
@@ -1680,7 +1836,24 @@ async fn generation_validation_errors_and_job_pruning() {
 
     let response = app
         .post_json(
-            "/v1/images/generations",
+            "/v1/sdcpp/images/generations",
+            json!({"model": "image-model", "prompt": "a lovely cat"}),
+        )
+        .await;
+    let message = response.assert_error(StatusCode::CONFLICT);
+    assert!(message.contains("cannot run sd.cpp native jobs"));
+
+    let response = app
+        .post_json(
+            "/v1/videos/generations",
+            json!({"model": "image-model", "workflow": {}}),
+        )
+        .await;
+    assert_eq!(response.assert_error(StatusCode::NOT_FOUND), "not found");
+
+    let response = app
+        .post_json(
+            "/v1/comfyui/images/generations",
             json!({"model": "stub-model", "workflow": {}}),
         )
         .await;
@@ -1689,7 +1862,7 @@ async fn generation_validation_errors_and_job_pruning() {
 
     let response = app
         .post_json(
-            "/v1/videos/generations",
+            "/v1/comfyui/videos/generations",
             json!({"model": "image-model", "workflow": {}}),
         )
         .await;
@@ -1697,7 +1870,10 @@ async fn generation_validation_errors_and_job_pruning() {
     assert!(message.contains("does not support task `video_generation`"));
 
     let response = app
-        .post_json("/v1/images/generations", json!({"model": "image-model"}))
+        .post_json(
+            "/v1/comfyui/images/generations",
+            json!({"model": "image-model"}),
+        )
         .await;
     assert_eq!(
         response.assert_error(StatusCode::BAD_REQUEST),
@@ -1706,7 +1882,7 @@ async fn generation_validation_errors_and_job_pruning() {
 
     let response = app
         .post_json(
-            "/v1/images/generations",
+            "/v1/comfyui/images/generations",
             json!({"model": "image-model", "workflow": []}),
         )
         .await;
@@ -1716,7 +1892,7 @@ async fn generation_validation_errors_and_job_pruning() {
     );
 
     let response = app
-        .post_json("/v1/images/generations", json!({"workflow": {}}))
+        .post_json("/v1/comfyui/images/generations", json!({"workflow": {}}))
         .await;
     assert_eq!(
         response.assert_error(StatusCode::BAD_REQUEST),
@@ -1726,7 +1902,7 @@ async fn generation_validation_errors_and_job_pruning() {
     let response = app
         .send(
             Method::POST,
-            "/v1/images/generations",
+            "/v1/comfyui/images/generations",
             Some("application/json"),
             Body::from("[]"),
         )
@@ -1738,12 +1914,20 @@ async fn generation_validation_errors_and_job_pruning() {
 
     let response = app
         .post_json(
-            "/v1/images/generations",
+            "/v1/comfyui/images/generations",
             json!({"model": "image-model", "workflow": {"1": {}}}),
         )
         .await;
-    assert_eq!(response.status, StatusCode::OK);
-    let job_id = response.json()["job"].as_str().expect("job id").to_string();
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    let accepted = response.json();
+    let job_id = accepted["id"].as_str().expect("job id").to_string();
+    assert_eq!(accepted["status"], "queued");
+    let events = app.get(&format!("/v1/jobs/{job_id}/events")).await;
+    assert_eq!(events.status, StatusCode::OK);
+    let frames = sse_jobs(&events.body);
+    let last = frames.last().expect("SSE frames");
+    assert_eq!(last["status"], "completed");
+    assert_eq!(last["progress"], 1.0);
 
     let response = app.get("/v1/jobs/Bad").await;
     assert_eq!(
@@ -1837,4 +2021,182 @@ async fn generation_validation_errors_and_job_pruning() {
         .post("/api/v1/models/image-model/unload", Body::empty())
         .await;
     assert_eq!(response.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn sdcpp_generation_jobs_report_progress_and_artifacts() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let app = open_runtime_app(temp);
+    pull_model(&app, "sdcpp-image-model").await;
+    pull_model(&app, "sdcpp-video-model").await;
+
+    let response = app
+        .post_json(
+            "/v1/sdcpp/images/generations",
+            json!({
+                "model": "sdcpp-image-model",
+                "prompt": "a lovely cat",
+                "width": 512,
+                "height": 512,
+            }),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    let accepted = response.json();
+    let job_id = accepted["id"].as_str().expect("job id").to_string();
+    assert_eq!(accepted["model"], "sdcpp-image-model");
+    assert_eq!(accepted["task"], "image_generation");
+    assert_eq!(accepted["status"], "queued");
+    let location = response
+        .headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(location, format!("/v1/jobs/{job_id}"));
+
+    let events = app.get(&format!("/v1/jobs/{job_id}/events")).await;
+    assert_eq!(events.status, StatusCode::OK);
+    assert_eq!(events.content_type(), Some("text/event-stream"));
+    let frames = sse_jobs(&events.body);
+    let last = frames.last().expect("final SSE frame");
+    assert_eq!(last["status"], "completed");
+    assert_eq!(last["progress"], 1.0);
+    let files = last["files"].as_array().expect("image files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["filename"], "image-0.png");
+    assert_eq!(files[0]["content_type"], "image/png");
+    assert_eq!(files[0]["size"], 14);
+    assert_eq!(files[0]["sha256"].as_str().expect("sha256").len(), 64);
+    let file_uri = files[0]["url"].as_str().expect("file url").to_string();
+    let response = app.get(&file_uri).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some("image/png"));
+    let disposition = response
+        .headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert!(disposition.contains("filename=\"image-0.png\""));
+    assert_eq!(response.body, b"sd-image-bytes");
+
+    let response = app
+        .post_json(
+            "/v1/sdcpp/videos/generations",
+            json!({"model": "sdcpp-image-model", "prompt": "a walking cat"}),
+        )
+        .await;
+    let message = response.assert_error(StatusCode::BAD_REQUEST);
+    assert!(message.contains("does not support task `video_generation`"));
+
+    let video_body = json!({
+        "model": "sdcpp-video-model",
+        "prompt": "a walking cat",
+        "video_frames": 33,
+    });
+    let response = app
+        .post_json("/v1/sdcpp/videos/generations", video_body.clone())
+        .await;
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    let accepted = response.json();
+    let video_id = accepted["id"].as_str().expect("video job id").to_string();
+    assert_eq!(accepted["task"], "video_generation");
+    assert_eq!(accepted["status"], "queued");
+    let location = response
+        .headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(location, format!("/v1/jobs/{video_id}"));
+
+    let events = app.get(&format!("/v1/jobs/{video_id}/events")).await;
+    assert_eq!(events.status, StatusCode::OK);
+    let frames = sse_jobs(&events.body);
+    assert!(
+        frames.len() >= 2,
+        "expected progress snapshots, got {} frames",
+        frames.len()
+    );
+    let progress: Vec<f64> = frames
+        .iter()
+        .map(|frame| frame["progress"].as_f64().expect("progress"))
+        .collect();
+    assert!(progress.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!(
+        progress.iter().any(|value| (value - 0.45).abs() < 1e-9),
+        "expected sd.cpp sampling progress hint in {progress:?}"
+    );
+    let last = frames.last().expect("final SSE frame");
+    assert_eq!(last["status"], "completed");
+    assert_eq!(last["progress"], 1.0);
+    let files = last["files"].as_array().expect("video files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["filename"], "video-0.webm");
+    assert_eq!(files[0]["content_type"], "video/webm");
+    assert_eq!(files[0]["size"], 14);
+    let file_uri = files[0]["url"].as_str().expect("file url").to_string();
+    let response = app.get(&file_uri).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some("video/webm"));
+    let disposition = response
+        .headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert!(disposition.contains("filename=\"video-0.webm\""));
+    assert_eq!(response.body, b"sd-video-bytes");
+
+    let response = app
+        .post_json("/v1/sdcpp/videos/generations", video_body)
+        .await;
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    let cancel_id = response.json()["id"].as_str().expect("job id").to_string();
+    let response = app
+        .post(&format!("/v1/jobs/{cancel_id}/cancel"), Body::empty())
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json()["status"], "cancelled");
+    assert_eq!(response.json()["files"], json!([]));
+
+    let events = app.get(&format!("/v1/jobs/{cancel_id}/events")).await;
+    assert_eq!(events.status, StatusCode::OK);
+    let frames = sse_jobs(&events.body);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["status"], "cancelled");
+
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let response = app.get(&format!("/v1/jobs/{cancel_id}")).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json()["status"], "cancelled");
+    assert_eq!(response.json()["files"], json!([]));
+
+    pull_model(&app, "fail-sdcpp-model").await;
+    let response = app
+        .post_json(
+            "/v1/sdcpp/images/generations",
+            json!({"model": "fail-sdcpp-model", "prompt": "a doomed cat"}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    let failed_id = response.json()["id"].as_str().expect("job id").to_string();
+    let events = app.get(&format!("/v1/jobs/{failed_id}/events")).await;
+    assert_eq!(events.status, StatusCode::OK);
+    let frames = sse_jobs(&events.body);
+    let last = frames.last().expect("final SSE frame");
+    assert_eq!(last["status"], "failed");
+    assert!(
+        last["error"]
+            .as_str()
+            .expect("error message")
+            .contains("sd.cpp generation failed")
+    );
+    let response = app.get(&format!("/v1/jobs/{failed_id}")).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json()["status"], "failed");
+
+    for model in ["sdcpp-image-model", "sdcpp-video-model", "fail-sdcpp-model"] {
+        let response = app
+            .post(&format!("/api/v1/models/{model}/unload"), Body::empty())
+            .await;
+        assert_eq!(response.status, StatusCode::OK);
+    }
 }

@@ -5,12 +5,12 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use futures_util::{StreamExt, stream};
 use modelcruise_app::{
-    AppError, DefinitionMode, InferenceResponse, InstalledPackage, Job, JobStatus, ModelSummary,
+    AppError, DefinitionMode, InferenceResponse, InstalledPackage, Job, ModelSummary,
     ProcessSummary, Service, SourceEntry, SourceSummary, Task, is_valid_identifier,
 };
 use serde::de::DeserializeOwned;
@@ -57,7 +57,22 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/v1/decisions", post(decisions))
         .route("/v1/systemone", post(decisions))
         .route("/v1/images/generations", post(image_generations))
-        .route("/v1/videos/generations", post(video_generations))
+        .route(
+            "/v1/comfyui/images/generations",
+            post(comfyui_image_generations),
+        )
+        .route(
+            "/v1/comfyui/videos/generations",
+            post(comfyui_video_generations),
+        )
+        .route(
+            "/v1/sdcpp/images/generations",
+            post(sdcpp_image_generations),
+        )
+        .route(
+            "/v1/sdcpp/videos/generations",
+            post(sdcpp_video_generations),
+        )
         .route("/v1/jobs", get(list_jobs))
         .route("/v1/jobs/{id}", get(show_job))
         .route("/v1/jobs/{id}/events", get(job_events))
@@ -498,23 +513,6 @@ async fn decisions(State(state): State<AppState>, body: Bytes) -> Result<Respons
 }
 
 #[derive(Debug, Serialize)]
-struct GenerationResponse {
-    created: u64,
-    model: String,
-    job: String,
-    data: Vec<GenerationData>,
-}
-
-#[derive(Debug, Serialize)]
-struct GenerationData {
-    url: String,
-    filename: String,
-    content_type: String,
-    size: u64,
-    sha256: String,
-}
-
-#[derive(Debug, Serialize)]
 struct JobsResponse {
     jobs: Vec<Job>,
 }
@@ -531,15 +529,6 @@ struct PruneBody {
     older_than_secs: Option<u64>,
 }
 
-fn prefers_async_response(headers: &HeaderMap) -> bool {
-    headers.get_all("prefer").iter().any(|value| {
-        value.to_str().is_ok_and(|text| {
-            text.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("respond-async"))
-        })
-    })
-}
-
 fn accepted_job(job: &Job) -> Result<Response, ApiError> {
     let mut response = json_response(StatusCode::ACCEPTED, job)?;
     let location = HeaderValue::from_str(&format!("/v1/jobs/{}", job.id))
@@ -548,71 +537,59 @@ fn accepted_job(job: &Job) -> Result<Response, ApiError> {
     Ok(response)
 }
 
-fn generation_response(job: &Job) -> Result<Response, ApiError> {
-    match job.status {
-        JobStatus::Completed => {
-            let data = job
-                .files
-                .iter()
-                .map(|file| GenerationData {
-                    url: file.url.clone(),
-                    filename: file.filename.clone(),
-                    content_type: file.content_type.clone(),
-                    size: file.size,
-                    sha256: file.sha256.clone(),
-                })
-                .collect();
-            json_response(
-                StatusCode::OK,
-                &GenerationResponse {
-                    created: job.created_at,
-                    model: job.model.clone(),
-                    job: job.id.clone(),
-                    data,
-                },
-            )
-        }
-        JobStatus::Failed => Err(ApiError(AppError::Upstream(
-            job.error
-                .clone()
-                .unwrap_or_else(|| format!("generation job `{}` failed", job.id)),
-        ))),
-        JobStatus::Cancelled => Err(ApiError(AppError::Conflict(format!(
-            "generation job `{}` was cancelled",
-            job.id
-        )))),
-        _ => Err(ApiError(AppError::Internal(format!(
-            "generation job `{}` did not reach a terminal state",
-            job.id
-        )))),
-    }
-}
-
 async fn image_generations(
     State(state): State<AppState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let (model, parsed) = parse_inference_body(&body)?;
-    let job = state
-        .service
-        .submit_generation(&model, Task::ImageGeneration, parsed)
-        .await?;
-    if prefers_async_response(&headers) {
-        return accepted_job(&job);
-    }
-    let finished = state.service.wait_job(&job.id).await?;
-    generation_response(&finished)
+    let inference = state.service.image(&model, parsed).await?;
+    inference_response(inference)
 }
 
-async fn video_generations(
+async fn comfyui_image_generations(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let (model, parsed) = parse_inference_body(&body)?;
     let job = state
         .service
-        .submit_generation(&model, Task::VideoGeneration, parsed)
+        .submit_comfyui_generation(&model, Task::ImageGeneration, parsed)
+        .await?;
+    accepted_job(&job)
+}
+
+async fn comfyui_video_generations(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let (model, parsed) = parse_inference_body(&body)?;
+    let job = state
+        .service
+        .submit_comfyui_generation(&model, Task::VideoGeneration, parsed)
+        .await?;
+    accepted_job(&job)
+}
+
+async fn sdcpp_image_generations(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let (model, parsed) = parse_inference_body(&body)?;
+    let job = state
+        .service
+        .submit_sdcpp_generation(&model, Task::ImageGeneration, parsed)
+        .await?;
+    accepted_job(&job)
+}
+
+async fn sdcpp_video_generations(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let (model, parsed) = parse_inference_body(&body)?;
+    let job = state
+        .service
+        .submit_sdcpp_generation(&model, Task::VideoGeneration, parsed)
         .await?;
     accepted_job(&job)
 }
