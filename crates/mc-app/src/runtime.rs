@@ -1,10 +1,12 @@
 use std::path::Path;
 
 use mc_core::config::parse_toml;
-use mc_core::engine::{ConfigTemplate, EngineDefinition, Protocol};
-use mc_core::model::ModelManifest;
+use mc_core::engine::{ConfigTemplate, EngineDefinition};
+use mc_core::model::{ModelManifest, Task};
 use mc_core::package::{PackageKind, Wrap};
-use mc_runtime::{ChatResponse, DriverLoadRequest, LoadRequest, RuntimeError, TemplateSource};
+use mc_runtime::{
+    DriverLoadRequest, InferenceResponse, InferenceTask, LoadRequest, RuntimeError, TemplateSource,
+};
 use mc_store::BlobStore;
 use semver::VersionReq;
 use serde::Serialize;
@@ -144,15 +146,89 @@ impl Service {
         &self,
         name: &str,
         body: serde_json::Value,
-    ) -> Result<ChatResponse, AppError> {
+    ) -> Result<InferenceResponse, AppError> {
+        self.infer_task(name, Task::Chat, body).await
+    }
+
+    pub async fn embed(
+        &self,
+        name: &str,
+        body: serde_json::Value,
+    ) -> Result<InferenceResponse, AppError> {
+        self.infer_task(name, Task::Embedding, body).await
+    }
+
+    pub async fn rerank(
+        &self,
+        name: &str,
+        body: serde_json::Value,
+    ) -> Result<InferenceResponse, AppError> {
+        self.infer_task(name, Task::Rerank, body).await
+    }
+
+    pub async fn decide(
+        &self,
+        name: &str,
+        body: serde_json::Value,
+    ) -> Result<InferenceResponse, AppError> {
+        self.infer_task(name, Task::Decision, body).await
+    }
+
+    async fn infer_task(
+        &self,
+        name: &str,
+        task: Task,
+        body: serde_json::Value,
+    ) -> Result<InferenceResponse, AppError> {
+        if !is_valid_identifier(name) {
+            return Err(AppError::NotFound(format!("model `{name}` not found")));
+        }
+        let definition_path = self.store().models_dir().join(name).join("model.toml");
+        let definition_text = match std::fs::read_to_string(&definition_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::NotFound(format!(
+                    "model `{name}` is not installed"
+                )));
+            }
+            Err(error) => {
+                return Err(AppError::Internal(format!(
+                    "failed to read model definition: {error}"
+                )));
+            }
+        };
+        let manifest = parse_toml::<ModelManifest>(&definition_text).map_err(|_| {
+            AppError::NotFound(format!("model `{name}` is not installed correctly"))
+        })?;
+        if !manifest.tasks.contains(&task) {
+            return Err(AppError::Invalid(format!(
+                "model `{name}` does not support task `{}`",
+                task.as_str()
+            )));
+        }
+        let inference_task = match task {
+            Task::Chat => InferenceTask::Chat,
+            Task::Embedding => InferenceTask::Embedding,
+            Task::Rerank => InferenceTask::Rerank,
+            Task::Decision => InferenceTask::Decision,
+            other => {
+                return Err(AppError::Invalid(format!(
+                    "model `{name}` does not support task `{}`",
+                    other.as_str()
+                )));
+            }
+        };
         self.ensure_loaded(name).await?;
-        match self.runtime.chat(name, &body).await {
+        match self.runtime.infer(name, inference_task, &body).await {
             Ok(response) => Ok(response),
             Err(RuntimeError::NotLoaded { .. }) => {
                 self.ensure_loaded(name).await?;
-                self.runtime.chat(name, &body).await.map_err(map_chat_error)
+                self.runtime
+                    .infer(name, inference_task, &body)
+                    .await
+                    .map_err(map_inference_error)
             }
-            Err(error) => Err(map_chat_error(error)),
+            Err(error) => Err(map_inference_error(error)),
         }
     }
 
@@ -208,11 +284,7 @@ impl Service {
             })?;
         let registry_root = catalog_engine.registry_root;
         let engine = catalog_engine.definition;
-        if engine.protocol != Protocol::OpenaiHttp {
-            return Err(AppError::Conflict(format!(
-                "engine `{engine_name}` uses an unsupported protocol; only openai-http is supported"
-            )));
-        }
+        validate_model_tasks(&manifest, &engine)?;
         let engine_driver = engine.driver.as_ref();
         let lock_driver = lock.engine.driver.as_ref();
         match (engine_driver, lock_driver) {
@@ -338,9 +410,10 @@ impl Service {
                     lock.engine.engine_version
                 )));
             }
-            if driver_package.protocol != Some(Protocol::OpenaiHttp) {
+            if driver_package.protocol != Some(engine.protocol) {
                 return Err(AppError::Conflict(format!(
-                    "driver `{driver_name}` uses an unsupported protocol; only openai-http is supported"
+                    "driver `{driver_name}` protocol does not match engine `{engine_name}` protocol `{}`; run `mc driver install {driver_name}`",
+                    engine.protocol.as_str()
                 )));
             }
             let entrypoint = driver_package.entrypoint_path().map_err(|error| {
@@ -401,11 +474,37 @@ impl Service {
     }
 }
 
-fn map_chat_error(error: RuntimeError) -> AppError {
+pub(crate) fn validate_model_tasks(
+    manifest: &ModelManifest,
+    engine: &EngineDefinition,
+) -> Result<(), AppError> {
+    for task in &manifest.tasks {
+        if !engine.tasks.contains(task) {
+            return Err(AppError::Conflict(format!(
+                "model `{}` task `{}` is not supported by engine `{}`",
+                manifest.name,
+                task.as_str(),
+                engine.name
+            )));
+        }
+        if !engine.protocol.supports(*task) {
+            return Err(AppError::Conflict(format!(
+                "engine `{}` protocol `{}` does not support task `{}`",
+                engine.name,
+                engine.protocol.as_str(),
+                task.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn map_inference_error(error: RuntimeError) -> AppError {
     let message = error.to_string();
     match error {
         RuntimeError::Busy { .. } => AppError::Busy(message),
         RuntimeError::Upstream { .. } => AppError::Upstream(message),
+        RuntimeError::TaskUnsupported { .. } => AppError::Conflict(message),
         _ => AppError::Unavailable(message),
     }
 }

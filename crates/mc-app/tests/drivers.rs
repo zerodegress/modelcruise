@@ -750,7 +750,7 @@ async fn load_model_preflight_errors() {
         Some(("http-driver", "0.3.0", &lock_d03)),
     );
     let message = expect_load_conflict(&service, "model-driver-protocol").await;
-    assert!(message.contains("openai-http"));
+    assert!(message.contains("protocol does not match engine `wrapped` protocol `openai-http`"));
 
     write_load_model(
         &home,
@@ -783,7 +783,7 @@ async fn load_model_preflight_errors() {
         None,
     );
     let message = expect_load_conflict(&service, "model-legacy").await;
-    assert!(message.contains("openai-http"));
+    assert!(message.contains("protocol `cli` does not support task `chat`"));
 
     write_load_model(
         &home,

@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::catalog::Catalog;
 use crate::engines::{driver_package_matches, engine_variant, package_matches, resolver_packages};
+use crate::runtime::validate_model_tasks;
 use crate::{AppError, Service, format_issues, is_valid_identifier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -258,6 +259,7 @@ impl Service {
             .ok_or_else(|| {
                 AppError::Conflict(format!("engine definition `{engine_name}` not found"))
             })?;
+        validate_model_tasks(&definition.manifest, &engine.definition)?;
         let packages = resolver_packages(catalog);
         let request = ResolveRequest::from(&definition.manifest.engine);
         let resolution = resolve(&engine.definition, &request, &packages)

@@ -16,7 +16,7 @@ pub use mc_core::engine::EngineDefinition;
 pub use mc_core::lock::ModelLock;
 pub use mc_core::model::ModelManifest;
 pub use mc_core::sources_config::SourceEntry;
-pub use mc_runtime::ChatResponse;
+pub use mc_runtime::{ChatResponse, InferenceResponse};
 pub use mc_sources::packages::InstalledPackage;
 pub use mc_sources::sources::SourceSummary;
 
