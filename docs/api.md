@@ -76,15 +76,25 @@ Errors before downloading begins (validation, missing engine/driver, source reso
 
 ## Inference API (`/v1`)
 
-All inference routes require a JSON object body containing a non-empty string `"model"` field. If the model is installed but not currently loaded, the server loads it automatically before forwarding. Upstream HTTP status codes and `Content-Type` headers (including `text/event-stream` for SSE) are forwarded directly to the caller.
+All inference routes except `POST /v1/audio/transcriptions` require a JSON object body containing a non-empty string `"model"` field. `POST /v1/audio/transcriptions` requires a `multipart/form-data` body with a non-empty `model` form field and forwards the original multipart payload and `Content-Type` unchanged. If the model is installed but not currently loaded, the server loads it automatically before forwarding. Upstream HTTP status codes and `Content-Type` headers (including `text/event-stream` for SSE and audio response types) are forwarded directly to the caller.
 
 | Method & Path | Required Model Task | Upstream Protocol & Path | Notes |
 | --- | --- | --- | --- |
 | `POST /v1/chat/completions` | `chat` | `openai-http` -> `/v1/chat/completions` | Supports SSE streaming when `"stream": true`. |
 | `POST /v1/embeddings` | `embedding` | `openai-http` -> `/v1/embeddings` | OpenAI-compatible embeddings payload. |
 | `POST /v1/rerank` | `rerank` | `openai-http` -> `/v1/rerank` | Document reranking payload. |
+| `POST /v1/audio/speech` | `tts` | `openai-http` -> `/v1/audio/speech` | JSON speech synthesis payload; upstream audio response bytes and `Content-Type` are forwarded. |
+| `POST /v1/audio/transcriptions` | `asr` | `openai-http` -> `/v1/audio/transcriptions` | `multipart/form-data` with a non-empty `model` field and audio payload (for example `file`); original payload and `Content-Type` are forwarded. |
 | `POST /v1/decisions` | `decision` | `systemone-http` -> `/v1/systemone` | System One decisions (`state` + `questions` of kind `noul`, `choice`, `score` -> `answers`). |
 | `POST /v1/systemone` | `decision` | `systemone-http` -> `/v1/systemone` | Alias of `POST /v1/decisions`. |
+
+Example speech synthesis request (`POST /v1/audio/speech`):
+
+```json
+{ "model": "example-tts", "input": "Hello", "voice": "alloy", "response_format": "mp3" }
+```
+
+For `POST /v1/audio/transcriptions`, send `multipart/form-data` with a non-empty `model` field such as `example-asr` and the audio `file` field; the upstream response body is forwarded unchanged.
 
 Example System One decision request (`state` may be any text or JSON value; `questions` is an object keyed by question id):
 

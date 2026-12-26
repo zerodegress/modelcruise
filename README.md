@@ -16,7 +16,7 @@ ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axu
   - Optional `[lifecycle] idle_timeout_secs` (positive integer; disabled by default) automatically unloads idle models without interrupting in-flight or streaming requests, and auto-reloads on the next inference request.
   - Optional `[lifecycle] max_in_flight` limits concurrent inference requests per model across all tasks, returning HTTP `429` when reached.
 - **Inference & management HTTP APIs**:
-  - OpenAI-compatible `POST /v1/chat/completions` (with SSE streaming), `POST /v1/embeddings`, and `POST /v1/rerank` over `openai-http`.
+  - OpenAI-compatible `POST /v1/chat/completions` (with SSE streaming), `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/audio/speech` (JSON), and `POST /v1/audio/transcriptions` (`multipart/form-data`) over `openai-http`.
   - System One decisions at `POST /v1/decisions` (alias `POST /v1/systemone`) with `state` and `questions` (`noul`, `choice`, `score`) returning `answers` over `systemone-http`.
   - Strict task gating: models must declare the requested task (HTTP `400` otherwise), and model tasks must match the engine tasks and protocol at pull and load (HTTP `409` otherwise).
   - Full management API under `/api/v1`.
@@ -24,8 +24,8 @@ ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axu
 ### Current Limitations
 
 - **Loopback only**: `mc serve` refuses non-loopback bind addresses until authentication is implemented.
-- **Supported protocols and tasks**: Runtime inference supports `openai-http` (`chat`, `embedding`, `rerank`) and `systemone-http` (`decision`). Other schema-defined protocols (`comfyui-http`, `cli`) and tasks (`tts`, `asr`, `image_generation`, `video_generation`) are not yet runnable.
-- **Structured tasks are HTTP-only**: `mc run` supports `chat` only.
+- **Supported protocols and tasks**: Runtime inference supports `openai-http` (`chat`, `embedding`, `rerank`, `tts`, `asr`) and `systemone-http` (`decision`). Other schema-defined protocols (`comfyui-http`, `cli`) and tasks (`image_generation`, `video_generation`) are not yet runnable.
+- **Non-chat tasks are HTTP-only**: `mc run` supports `chat` only.
 - **Explicit installation**: Packages and weights are never downloaded implicitly during `load` or inference.
 
 ## Quick Start
@@ -123,7 +123,7 @@ See [docs/configuration.md](docs/configuration.md) for the complete registry lay
 - **Engines & drivers**: `GET /api/v1/engines`, `GET /api/v1/engines/{name}`, `POST /api/v1/engines/{name}/install`, `GET /api/v1/drivers`, `GET /api/v1/drivers/{name}`, `POST /api/v1/drivers/{name}/install`
 - **Packages**: `GET /api/v1/packages`, `DELETE /api/v1/packages/{kind}/{name}/{version}`
 - **Models & processes**: `GET/POST /api/v1/models`, `GET/DELETE /api/v1/models/{name}`, `POST /api/v1/models/pull` (`?dry_run=true` or NDJSON stream), `POST /api/v1/models/{name}/load`, `POST /api/v1/models/{name}/unload`, `GET /api/v1/ps`
-- **Inference**: `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/decisions` (alias `POST /v1/systemone`)
+- **Inference**: `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/decisions` (alias `POST /v1/systemone`)
 
 See [docs/api.md](docs/api.md) for request/response payloads, streaming event formats, and error status codes.
 

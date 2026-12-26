@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Speech synthesis and transcription tasks**: `openai-http` engines can run `tts` and `asr` models through `POST /v1/audio/speech` (JSON) and `POST /v1/audio/transcriptions` (`multipart/form-data`), forwarding upstream audio responses and sharing per-model concurrency limits and idle unloading with other inference tasks.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

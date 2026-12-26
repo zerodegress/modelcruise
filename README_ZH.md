@@ -14,9 +14,9 @@ ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多�
 - **进程组监督与配置模板**：将引擎与 driver 作为进程组统一监督，在卸载、崩溃或服务关闭时一并清理；运行时渲染 MiniJinja 配置模板并通过 `{config}` 占位符传给命令。
 - **闲置卸载与并发限制**：
   - 引擎可选配置 `[lifecycle] idle_timeout_secs`（正整数秒；默认禁用），自动卸载闲置模型且不中断在途或流式推理请求；下一次推理请求到来时自动重新加载。
-  - 引擎可选配置 `[lifecycle] max_in_flight`，按模型限制总并发推理请求数（在 `chat`、`embedding`、`rerank`、`decision` 之间共享），达到上限时返回 HTTP `429`。
+  - 引擎可选配置 `[lifecycle] max_in_flight`，按模型限制总并发推理请求数（在 `chat`、`embedding`、`rerank`、`tts`、`asr`、`decision` 之间共享），达到上限时返回 HTTP `429`。
 - **推理与管理 HTTP API**：
-  - 基于 `openai-http` 提供 `POST /v1/chat/completions`（支持 SSE 流式）、`POST /v1/embeddings` 与 `POST /v1/rerank`。
+  - 基于 `openai-http` 提供 `POST /v1/chat/completions`（支持 SSE 流式）、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/audio/speech`（JSON）与 `POST /v1/audio/transcriptions`（`multipart/form-data`）。
   - 基于 `systemone-http` 提供 `POST /v1/decisions`（别名 `POST /v1/systemone`）System One 判别接口，传入 `state` 与 `questions`（`noul`、`choice`、`score`）并返回 `answers`。
   - 严格任务门控：模型未声明所请求任务时推理返回 HTTP `400`；拉取与加载时若模型任务不被引擎任务和协议支持则返回 HTTP `409`。
   - `/api/v1` 下提供完整的管理 API。
@@ -24,8 +24,8 @@ ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多�
 ### 当前限制
 
 - **仅允许回环地址**：在鉴权实现前，`mc serve` 拒绝绑定非回环地址。
-- **支持的协议与任务**：当前运行时支持 `openai-http`（`chat`、`embedding`、`rerank`）和 `systemone-http`（`decision`）；Schema 中定义的其余协议（`comfyui-http`、`cli`）与任务（`tts`、`asr`、`image_generation`、`video_generation`）暂不可运行。
-- **结构化任务仅限 HTTP**：`mc run` 仅支持 `chat`。
+- **支持的协议与任务**：当前运行时支持 `openai-http`（`chat`、`embedding`、`rerank`、`tts`、`asr`）和 `systemone-http`（`decision`）；Schema 中定义的其余协议（`comfyui-http`、`cli`）与任务（`image_generation`、`video_generation`）暂不可运行。
+- **非对话任务仅限 HTTP**：`mc run` 仅支持 `chat`。
 - **显式安装**：`load` 和推理请求不会隐式联网下载包或模型权重。
 
 ## 快速开始
@@ -123,7 +123,7 @@ idle_timeout_secs = 300
 - **引擎与 Driver**：`GET /api/v1/engines`、`GET /api/v1/engines/{name}`、`POST /api/v1/engines/{name}/install`、`GET /api/v1/drivers`、`GET /api/v1/drivers/{name}`、`POST /api/v1/drivers/{name}/install`
 - **已安装包**：`GET /api/v1/packages`、`DELETE /api/v1/packages/{kind}/{name}/{version}`
 - **模型与进程**：`GET/POST /api/v1/models`、`GET/DELETE /api/v1/models/{name}`、`POST /api/v1/models/pull`（`?dry_run=true` 或 NDJSON 流）、`POST /api/v1/models/{name}/load`、`POST /api/v1/models/{name}/unload`、`GET /api/v1/ps`
-- **推理接口**：`POST /v1/chat/completions`、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/decisions`（别名 `POST /v1/systemone`）
+- **推理接口**：`POST /v1/chat/completions`、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/audio/speech`、`POST /v1/audio/transcriptions`、`POST /v1/decisions`（别名 `POST /v1/systemone`）
 
 请求/响应体、流式事件格式与错误状态码详见 [docs/api.md](docs/api.md)。
 

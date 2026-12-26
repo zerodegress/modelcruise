@@ -88,7 +88,7 @@ min_vram = "4GiB"
 ### Fields
 
 - `tasks` (required, non-empty, unique): values in `chat`, `embedding`, `rerank`, `tts`, `asr`, `image_generation`, `video_generation`, `decision`.
-  - Currently runnable tasks: `chat`, `embedding`, `rerank` (`openai-http`) and `decision` (`systemone-http`).
+  - Currently runnable tasks: `chat`, `embedding`, `rerank`, `tts`, `asr` (`openai-http`) and `decision` (`systemone-http`).
 - `aliases` (optional): unique identifiers, none equal to `name`.
 - `[engine]`:
   - `name` (required): engine identifier.
@@ -157,7 +157,7 @@ min_vram = "4GiB"
 
 ### Reference Details
 
-- `protocol`: `openai-http` (supports `chat`, `embedding`, `rerank`), `systemone-http` (supports `decision`), `comfyui-http` (schema only), `cli` (schema only).
+- `protocol`: `openai-http` (supports `chat`, `embedding`, `rerank`, `tts`, `asr`), `systemone-http` (supports `decision`), `comfyui-http` (schema only), `cli` (schema only).
 - `version_scheme`:
   - `semver` (default): standard SemVer versions and requirements.
   - `llama-build`: versions like `b4500`; comma-separated comparators using `>=`, `>`, `<=`, `<`, `=` (e.g. `>=b4500, <b6000`).

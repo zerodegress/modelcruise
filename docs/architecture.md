@@ -33,7 +33,7 @@ modelcruise-sources   modelcruise-engines
 | `modelcruise-store` | `$MC_HOME` directory initialization (`Store`), atomic file writes (`write_atomic`), and SHA-256 content-addressed blob storage (`BlobStore`). |
 | `modelcruise-sources` | Offline registry loading and linting, Git source cloning/updating, model weight resolution/downloading (`hf://`, `ms://`, `https://`, `file:///`), and package archive installation (`zip`, `tar`, `tar.gz`, `tar.zst`). |
 | `modelcruise-engines` | Command/argument assembly, `{...}` placeholder rendering, typed parameter validation, and strict MiniJinja config template rendering. |
-| `modelcruise-runtime` | Supervised engine and driver process groups (`nix`), readiness probing, `max_in_flight` concurrency limiting, `idle_timeout_secs` unloading, and loopback HTTP inference proxying. |
+| `modelcruise-runtime` | Supervised engine and driver process groups (`nix`), readiness probing, `max_in_flight` concurrency limiting, `idle_timeout_secs` unloading, and loopback HTTP inference proxying for JSON and raw multipart payloads. |
 | `modelcruise-app` | Application `Service` coordinating catalog merging, package management, model pull/create/delete, task/protocol validation, and runtime lifecycle calls. |
 | `modelcruise-api` | `axum` HTTP server mapping `/healthz`, `/api/v1/*`, and `/v1/*` routes to `modelcruise-app::Service`, including NDJSON and SSE streaming. |
 | `modelcruise-cli` | `mc` CLI binary (`clap`). Runs `mc serve` and offline `mc source lint` directly; all other commands talk to `mc serve` over HTTP (`MC_SERVER`). |
@@ -96,8 +96,8 @@ First match wins for duplicate model names, engine names, and `(package_name, pa
 
 ### Inference, Concurrency, and Idle Unloading
 
-- **Task gating**: Every `/v1/*` inference request checks that the model declares the requested task (`400 Bad Request` otherwise), auto-loads the model if it is not currently running, and forwards the JSON payload to the upstream loopback endpoint:
-  - `openai-http`: `chat` -> `/v1/chat/completions`, `embedding` -> `/v1/embeddings`, `rerank` -> `/v1/rerank`
+- **Task gating**: Every `/v1/*` inference request checks that the model declares the requested task (`400 Bad Request` otherwise), auto-loads the model if it is not currently running, and forwards the payload to the upstream loopback endpoint:
+  - `openai-http`: `chat` -> `/v1/chat/completions`, `embedding` -> `/v1/embeddings`, `rerank` -> `/v1/rerank`, `tts` -> `/v1/audio/speech` (JSON payloads), `asr` -> `/v1/audio/transcriptions` (`multipart/form-data`; the API extracts the `model` field for routing while forwarding the original body and `Content-Type` unchanged)
   - `systemone-http`: `decision` -> `/v1/systemone`
-- **Concurrency (`max_in_flight`)**: When set on `[lifecycle]`, a per-model semaphore limits total concurrent inference requests across all tasks (`chat`, `embedding`, `rerank`, `decision`), returning `429 Too Many Requests` when full.
+- **Concurrency (`max_in_flight`)**: When set on `[lifecycle]`, a per-model semaphore limits total concurrent inference requests across all tasks (`chat`, `embedding`, `rerank`, `tts`, `asr`, `decision`), returning `429 Too Many Requests` when full.
 - **Idle unloading (`idle_timeout_secs`)**: Disabled by default. When set to a positive integer on `[lifecycle]`, a background reaper polls every 500ms and unloads models with zero active requests whose elapsed idle time exceeds the threshold. Because `InferenceGuard` stays alive for the full duration of streaming (SSE) responses, active streams are never interrupted; the next request after an idle unload automatically reloads the model.
