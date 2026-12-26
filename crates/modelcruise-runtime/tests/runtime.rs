@@ -34,6 +34,8 @@ use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 use wiremock::matchers::body_json;
+use wiremock::matchers::body_string;
+use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
@@ -1741,6 +1743,110 @@ async fn decision_infer_targets_systemone_endpoint() {
 }
 
 #[tokio::test]
+async fn speech_and_transcription_forward_to_audio_endpoints() {
+    let server = MockServer::start().await;
+    mount_health(&server).await;
+    let speech_body = json!({
+        "model": "audio-model",
+        "input": "hello",
+        "voice": "alloy",
+        "response_format": "mp3"
+    });
+    let speech_reply = b"ID3-audio-reply".to_vec();
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/speech"))
+        .and(body_json(speech_body.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(speech_reply.clone(), "audio/mpeg"))
+        .mount(&server)
+        .await;
+    let content_type = "multipart/form-data; boundary=audio-boundary";
+    let multipart_body = "--audio-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\naudio-model\r\n--audio-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF-audio-bytes\r\n--audio-boundary--\r\n";
+    let transcription_reply = json!({"text": "hello world"});
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .and(header("content-type", content_type))
+        .and(body_string(multipart_body))
+        .respond_with(ResponseTemplate::new(200).set_body_json(transcription_reply.clone()))
+        .mount(&server)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.tasks = vec![Task::Tts, Task::Asr];
+    let info = runtime
+        .load(load_request(
+            "audio-model",
+            definition,
+            Some(server.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let (response, guard) = runtime
+        .infer("audio-model", InferenceTask::Tts, &speech_body)
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(!guard.holds_permit());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "audio/mpeg");
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        speech_reply.as_slice()
+    );
+    let (response, guard) = runtime
+        .infer_multipart(
+            "audio-model",
+            InferenceTask::Asr,
+            content_type,
+            multipart_body.as_bytes(),
+        )
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(!guard.holds_permit());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        transcription_reply
+    );
+    let error = runtime
+        .infer_multipart(
+            "audio-model",
+            InferenceTask::Asr,
+            "application/json",
+            multipart_body.as_bytes(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "engine request for model `audio-model` failed: request content type must be multipart/form-data"
+    );
+    let error = runtime
+        .infer_multipart("audio-model", InferenceTask::Asr, content_type, b"")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "engine request for model `audio-model` failed: request body must not be empty"
+    );
+    let requests = server.received_requests().await.unwrap();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[0].url.path(), "/v1/audio/speech");
+    assert_eq!(posts[1].url.path(), "/v1/audio/transcriptions");
+    runtime.unload("audio-model").await.unwrap();
+    assert!(process_gone(info.pid));
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
 async fn infer_rejects_unsupported_task_or_protocol() {
     let server = MockServer::start().await;
     mount_health(&server).await;
@@ -1781,6 +1887,8 @@ async fn infer_rejects_unsupported_task_or_protocol() {
     let cases = [
         ("chat-only-model", InferenceTask::Embedding, "embedding"),
         ("chat-only-model", InferenceTask::Rerank, "rerank"),
+        ("chat-only-model", InferenceTask::Tts, "tts"),
+        ("chat-only-model", InferenceTask::Asr, "asr"),
         ("systemone-mixed-model", InferenceTask::Chat, "chat"),
         ("comfyui-model", InferenceTask::Chat, "chat"),
     ];
@@ -1821,8 +1929,10 @@ async fn max_in_flight_is_shared_across_inference_tasks() {
     mount_health(&server).await;
     let chat_body = json!({"model": "shared-model", "messages": []});
     let embedding_body = json!({"model": "shared-model", "input": "hello"});
+    let speech_body = json!({"model": "shared-model", "input": "hello"});
     let chat_reply = json!({"endpoint": "chat"});
     let embedding_reply = json!({"endpoint": "embeddings"});
+    let speech_reply = json!({"endpoint": "speech"});
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_json(chat_body.clone()))
@@ -1835,10 +1945,16 @@ async fn max_in_flight_is_shared_across_inference_tasks() {
         .respond_with(ResponseTemplate::new(200).set_body_json(embedding_reply.clone()))
         .mount(&server)
         .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/speech"))
+        .and(body_json(speech_body.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(speech_reply.clone()))
+        .mount(&server)
+        .await;
     let temp = tempdir().unwrap();
     let runtime = Runtime::new().unwrap();
     let mut definition = dummy_engine(Some("/health"), 5, 1);
-    definition.tasks = vec![Task::Chat, Task::Embedding];
+    definition.tasks = vec![Task::Chat, Task::Embedding, Task::Tts];
     definition.lifecycle.max_in_flight = Some(1);
     let info = runtime
         .load(load_request(
@@ -1884,6 +2000,24 @@ async fn max_in_flight_is_shared_across_inference_tasks() {
     assert_eq!(
         response.json::<serde_json::Value>().await.unwrap(),
         chat_reply
+    );
+    let busy_audio = runtime
+        .infer("shared-model", InferenceTask::Tts, &speech_body)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(busy_audio, RuntimeError::Busy { .. }));
+    drop(guard);
+    let audio: InferenceResponse = runtime
+        .infer("shared-model", InferenceTask::Tts, &speech_body)
+        .await
+        .unwrap();
+    let (response, guard) = audio.into_parts();
+    assert!(guard.holds_permit());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        speech_reply
     );
     drop(guard);
     let third: InferenceResponse = runtime

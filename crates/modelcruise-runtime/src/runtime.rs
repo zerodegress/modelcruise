@@ -92,6 +92,8 @@ pub enum InferenceTask {
     Chat,
     Embedding,
     Rerank,
+    Tts,
+    Asr,
     Decision,
 }
 
@@ -101,6 +103,8 @@ impl InferenceTask {
             Self::Chat => Task::Chat,
             Self::Embedding => Task::Embedding,
             Self::Rerank => Task::Rerank,
+            Self::Tts => Task::Tts,
+            Self::Asr => Task::Asr,
             Self::Decision => Task::Decision,
         }
     }
@@ -110,9 +114,19 @@ impl InferenceTask {
             Self::Chat => "chat",
             Self::Embedding => "embedding",
             Self::Rerank => "rerank",
+            Self::Tts => "tts",
+            Self::Asr => "asr",
             Self::Decision => "decision",
         }
     }
+}
+
+enum InferencePayload<'a> {
+    Json(&'a serde_json::Value),
+    Multipart {
+        content_type: &'a str,
+        body: &'a [u8],
+    },
 }
 
 struct ActivityTracker {
@@ -629,6 +643,31 @@ impl Runtime {
         task: InferenceTask,
         body: &serde_json::Value,
     ) -> Result<InferenceResponse, RuntimeError> {
+        self.infer_payload(model, task, InferencePayload::Json(body))
+            .await
+    }
+
+    pub async fn infer_multipart(
+        &self,
+        model: &str,
+        task: InferenceTask,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<InferenceResponse, RuntimeError> {
+        self.infer_payload(
+            model,
+            task,
+            InferencePayload::Multipart { content_type, body },
+        )
+        .await
+    }
+
+    async fn infer_payload(
+        &self,
+        model: &str,
+        task: InferenceTask,
+        payload: InferencePayload<'_>,
+    ) -> Result<InferenceResponse, RuntimeError> {
         let (service_port, endpoint, permit, activity_guard) = {
             let mut state = self.state.lock().await;
             let Some(existing) = state.processes.get_mut(model) else {
@@ -673,12 +712,6 @@ impl Runtime {
             let activity_guard = entry.activity.clone().enter();
             (service_port, endpoint, permit, activity_guard)
         };
-        if !body.is_object() {
-            return Err(RuntimeError::Upstream {
-                model: model.to_string(),
-                message: "request body must be a JSON object".to_string(),
-            });
-        }
         let mut dead = None;
         let alive = {
             let mut state = self.state.lock().await;
@@ -699,10 +732,37 @@ impl Runtime {
                 model: model.to_string(),
             });
         }
-        let response = self
-            .client
-            .post(inference_url(service_port, endpoint))
-            .json(body)
+        let request = self.client.post(inference_url(service_port, endpoint));
+        let request = match payload {
+            InferencePayload::Json(body) => {
+                if !body.is_object() {
+                    return Err(RuntimeError::Upstream {
+                        model: model.to_string(),
+                        message: "request body must be a JSON object".to_string(),
+                    });
+                }
+                request.json(body)
+            }
+            InferencePayload::Multipart { content_type, body } => {
+                let media_type = content_type.split(';').next().unwrap_or("").trim();
+                if !media_type.eq_ignore_ascii_case("multipart/form-data") {
+                    return Err(RuntimeError::Upstream {
+                        model: model.to_string(),
+                        message: "request content type must be multipart/form-data".to_string(),
+                    });
+                }
+                if body.is_empty() {
+                    return Err(RuntimeError::Upstream {
+                        model: model.to_string(),
+                        message: "request body must not be empty".to_string(),
+                    });
+                }
+                request
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .body(body.to_vec())
+            }
+        };
+        let response = request
             .send()
             .await
             .map_err(|error| RuntimeError::Upstream {
@@ -1053,6 +1113,8 @@ fn resolve_endpoint(protocol: Protocol, task: Task) -> Option<&'static str> {
         (Protocol::OpenaiHttp, Task::Chat) => Some("/v1/chat/completions"),
         (Protocol::OpenaiHttp, Task::Embedding) => Some("/v1/embeddings"),
         (Protocol::OpenaiHttp, Task::Rerank) => Some("/v1/rerank"),
+        (Protocol::OpenaiHttp, Task::Tts) => Some("/v1/audio/speech"),
+        (Protocol::OpenaiHttp, Task::Asr) => Some("/v1/audio/transcriptions"),
         (Protocol::SystemoneHttp, Task::Decision) => Some("/v1/systemone"),
         _ => None,
     }
@@ -1115,6 +1177,14 @@ mod tests {
             "http://127.0.0.1:8080/v1/rerank"
         );
         assert_eq!(
+            inference_url(8080, "/v1/audio/speech"),
+            "http://127.0.0.1:8080/v1/audio/speech"
+        );
+        assert_eq!(
+            inference_url(8080, "/v1/audio/transcriptions"),
+            "http://127.0.0.1:8080/v1/audio/transcriptions"
+        );
+        assert_eq!(
             inference_url(8080, "/v1/systemone"),
             "http://127.0.0.1:8080/v1/systemone"
         );
@@ -1135,6 +1205,14 @@ mod tests {
             Some("/v1/rerank")
         );
         assert_eq!(
+            resolve_endpoint(Protocol::OpenaiHttp, Task::Tts),
+            Some("/v1/audio/speech")
+        );
+        assert_eq!(
+            resolve_endpoint(Protocol::OpenaiHttp, Task::Asr),
+            Some("/v1/audio/transcriptions")
+        );
+        assert_eq!(
             resolve_endpoint(Protocol::SystemoneHttp, Task::Decision),
             Some("/v1/systemone")
         );
@@ -1148,6 +1226,12 @@ mod tests {
             resolve_endpoint(Protocol::SystemoneHttp, Task::Rerank),
             None
         );
+        assert_eq!(resolve_endpoint(Protocol::SystemoneHttp, Task::Tts), None);
+        assert_eq!(resolve_endpoint(Protocol::SystemoneHttp, Task::Asr), None);
+        assert_eq!(resolve_endpoint(Protocol::ComfyuiHttp, Task::Tts), None);
+        assert_eq!(resolve_endpoint(Protocol::ComfyuiHttp, Task::Asr), None);
+        assert_eq!(resolve_endpoint(Protocol::Cli, Task::Tts), None);
+        assert_eq!(resolve_endpoint(Protocol::Cli, Task::Asr), None);
         assert_eq!(resolve_endpoint(Protocol::ComfyuiHttp, Task::Chat), None);
         assert_eq!(resolve_endpoint(Protocol::Cli, Task::Chat), None);
     }
@@ -1158,6 +1242,8 @@ mod tests {
             (InferenceTask::Chat, Task::Chat, "chat"),
             (InferenceTask::Embedding, Task::Embedding, "embedding"),
             (InferenceTask::Rerank, Task::Rerank, "rerank"),
+            (InferenceTask::Tts, Task::Tts, "tts"),
+            (InferenceTask::Asr, Task::Asr, "asr"),
             (InferenceTask::Decision, Task::Decision, "decision"),
         ];
         for (task, core, name) in cases {
