@@ -1786,6 +1786,35 @@ async fn speech_and_transcription_forward_to_audio_endpoints() {
         .respond_with(ResponseTemplate::new(200).set_body_raw(speech_reply.clone(), "audio/mpeg"))
         .mount(&server)
         .await;
+    let extended_speech_body = json!({
+        "model": "audio-model",
+        "input": "hello with vendor fields",
+        "voice": {"id": "voice_example"},
+        "response_format": "wav",
+        "task_type": "Base",
+        "ref_audio": "data:audio/wav;base64,AAAA",
+        "ref_text": "reference transcript",
+        "instructions": "speak calmly",
+        "speed": 1.25,
+        "seed": 42,
+        "stream": false,
+        "normalize": true,
+        "stop": ["END", "STOP"],
+        "metadata": {
+            "tags": ["calm", "demo"],
+            "nested": {"enabled": true, "weight": 0.75, "note": null}
+        },
+        "kwargs": "{\"instruct\":\"calm voice\"}"
+    });
+    let extended_speech_reply = b"RIFF-extended-audio-reply".to_vec();
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/speech"))
+        .and(body_json(extended_speech_body.clone()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(extended_speech_reply.clone(), "audio/wav"),
+        )
+        .mount(&server)
+        .await;
     let content_type = "multipart/form-data; boundary=audio-boundary";
     let multipart_body = "--audio-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\naudio-model\r\n--audio-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF-audio-bytes\r\n--audio-boundary--\r\n";
     let transcription_reply = json!({"text": "hello world"});
@@ -1860,14 +1889,40 @@ async fn speech_and_transcription_forward_to_audio_endpoints() {
         error.to_string(),
         "engine request for model `audio-model` failed: request body must not be empty"
     );
+    let (response, guard) = runtime
+        .infer("audio-model", InferenceTask::Tts, &extended_speech_body)
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(!guard.holds_permit());
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "audio/wav");
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        extended_speech_reply.as_slice()
+    );
     let requests = server.received_requests().await.unwrap();
     let posts: Vec<_> = requests
         .iter()
         .filter(|request| request.method.as_str() == "POST")
         .collect();
-    assert_eq!(posts.len(), 2);
+    assert_eq!(posts.len(), 3);
     assert_eq!(posts[0].url.path(), "/v1/audio/speech");
     assert_eq!(posts[1].url.path(), "/v1/audio/transcriptions");
+    assert_eq!(posts[2].url.path(), "/v1/audio/speech");
+    let forwarded: serde_json::Value = serde_json::from_slice(&posts[2].body).unwrap();
+    assert_eq!(forwarded, extended_speech_body);
+    assert!(forwarded["voice"].is_object());
+    assert_eq!(forwarded["voice"]["id"], "voice_example");
+    assert_eq!(forwarded["model"], "audio-model");
+    assert_eq!(forwarded["task_type"], "Base");
+    assert_eq!(forwarded["ref_audio"], "data:audio/wav;base64,AAAA");
+    assert_eq!(forwarded["instructions"], "speak calmly");
+    assert!(forwarded["kwargs"].is_string());
+    assert!(forwarded["stream"].is_boolean());
+    assert!(forwarded["seed"].is_number());
+    assert!(forwarded["stop"].is_array());
+    assert!(forwarded["metadata"].is_object());
     runtime.unload("audio-model").await.unwrap();
     assert!(process_gone(info.pid));
     assert!(runtime.list().await.is_empty());
