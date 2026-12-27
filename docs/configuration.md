@@ -1,15 +1,33 @@
 # Configuration and Registry Reference
 
-All ModelCruise definitions use strict TOML schemas:
+[README](../README.md) · [Architecture](architecture.md) · **Configuration & Registry** · [HTTP API](api.md)
+
+## Contents
+
+- [Global Schema Rules](#global-schema-rules)
+- [Registry Layout & Offline Linting](#registry-layout--offline-linting)
+- [`registry.toml`](#registrytoml)
+- [`model.toml`](#modeltoml)
+- [`engine.toml`](#enginetoml)
+- [`package.toml`](#packagetoml)
+- [Package Resolution Order](#package-resolution-order)
+- [Command Placeholders and Config Templates](#command-placeholders-and-config-templates)
+- [`$MC_HOME/sources.toml`](#mc_homesourcestoml)
+- [`model.lock.json`](#modellockjson)
+
+## Global Schema Rules
+
+All ModelCruise configuration manifests enforce strict TOML validation:
 
 - `schema = 1` is required on every manifest.
 - Unknown fields are rejected (`deny_unknown_fields`).
 - Identifiers (`name`, `alias`, `variant`, parameter keys, `source.id`, `template.target`, optional registry `name`) must be 1–100 ASCII characters matching `^[a-z0-9][a-z0-9._-]*$`.
-- SHA-256 values must be 64 ASCII hex characters.
+- SHA-256 digests must be 64 ASCII hexadecimal characters.
+- Relative file paths (such as `template.file`, package `entrypoint`, and `local` package paths) must not contain NUL bytes, backslashes (`\`), leading `/`, Windows drive prefixes, or `.`/`..` traversal segments.
 
-## Registry Layout
+## Registry Layout & Offline Linting
 
-A registry (local directory or Git repository) has the following layout, validated offline with `mc source lint [PATH] [--json]`:
+A registry (local directory or Git repository) uses the following directory layout. Only `registry.toml` is strictly required; `models/`, `engines/`, and `packages/` directories are optional when empty.
 
 ```text
 <registry-root>/
@@ -31,7 +49,12 @@ A registry (local directory or Git repository) has the following layout, validat
             └── <optional-template-file>
 ```
 
-Directory names must match the manifest `name` field, and package filenames must match `<version>.toml` (SemVer). Using `kind = "local"` in a package source emits a lint warning because local paths are machine-specific.
+Validate a registry offline with `mc source lint [PATH] [--json]` (defaults to `.`):
+
+- Verifies `registry.toml` and every manifest against its strict `schema = 1` rules.
+- Verifies that directory names match `name` in `model.toml`, `engine.toml`, and package manifests.
+- Verifies that `packages/engine/` contains `kind = "engine"` manifests, `packages/driver/` contains `kind = "driver"` manifests, and each package filename matches `<version>.toml` (SemVer).
+- Emits a warning (not an error) when a package uses `source.kind = "local"`, because local paths are machine-specific and not portable.
 
 ## `registry.toml`
 
@@ -88,20 +111,28 @@ min_vram = "4GiB"
 ### Fields
 
 - `tasks` (required, non-empty, unique): values in `chat`, `embedding`, `rerank`, `tts`, `asr`, `image_generation`, `video_generation`, `decision`.
-  - Currently runnable tasks: `chat`, `embedding`, `rerank`, `tts`, `asr`, and `image_generation` (`openai-http`); `decision` (`systemone-http`); and `image_generation`, `video_generation` (`comfyui-http` and `sdcpp-http`).
+  - Runnable protocol/task combinations:
+    - `openai-http`: `chat`, `embedding`, `rerank`, `tts`, `asr`, `image_generation`
+    - `comfyui-http`: `image_generation`, `video_generation`
+    - `sdcpp-http`: `image_generation`, `video_generation`
+    - `systemone-http`: `decision`
 - `aliases` (optional): unique identifiers, none equal to `name`.
 - `[engine]`:
   - `name` (required): engine identifier.
   - `version` (optional): version requirement parsed according to the engine's `version_scheme`.
-  - `variant` (optional): locks a specific engine package variant.
-  - `config` (optional table): key/value overrides validated against the engine's `[params.<key>]` declarations.
+  - `variant` (optional): pins a specific engine package variant.
+  - `config` (optional table): key/value overrides validated at load time against the engine's `[params.<key>]` declarations (unknown keys are rejected).
 - `[source]`: unified `uri` supporting four schemes:
-  - `hf://<repo>` / `ms://<repo>`: optional `revision`, `include` (glob list), `exclude` (glob list); `sha256` is not allowed.
-  - `https://<url>`: optional `sha256`; `revision`, `include`, `exclude` are not allowed.
-  - `file:///<path>`: optional `sha256`; `revision`, `include`, `exclude` are not allowed.
+  - `hf://<repo>`: Hugging Face repository. Optional `revision` (defaults to `"main"`), `include` (glob list), `exclude` (glob list); `sha256` is not allowed.
+  - `ms://<repo>`: ModelScope repository. Optional `revision` (defaults to `"master"`), `include` (glob list), `exclude` (glob list); `sha256` is not allowed.
+  - `https://<url>`: direct file download. Optional `sha256`; `revision`, `include`, and `exclude` are not allowed.
+  - `file:///<path>`: local regular file. Optional `sha256`; `revision`, `include`, and `exclude` are not allowed.
+  - Glob filtering (`hf://` and `ms://`): when `include` is non-empty, a file must match at least one `include` pattern; any file matching an `exclude` pattern is skipped; at least one file must match or pull fails.
 - `[defaults]` (optional): `temperature` (`>= 0`, finite), `top_p` (`0..=1`), `top_k` (`> 0`), `repeat_penalty` (`>= 0`), `max_tokens` (`> 0`), `stop` (non-blank strings).
 - `[prompt]` (optional): `system`, `template_file`.
 - `[resources]` (optional): `gpu` (`auto` | `required` | `off`), `min_vram`.
+
+> `[defaults]`, `[prompt]`, and `[resources]` are validated manifest metadata; ModelCruise does not inject `[defaults]` or `[prompt]` into forwarded HTTP inference payloads.
 
 ## `engine.toml`
 
@@ -138,6 +169,7 @@ idle_timeout_secs = 300
 job_retention_secs = 86400
 
 [resources]
+gpu = "auto"
 min_vram = "4GiB"
 ```
 
@@ -155,26 +187,35 @@ min_vram = "4GiB"
   file = "config.yaml.j2"
   target = "config.yaml"
   ```
+- `[resources]`: same optional `gpu` (`auto` | `required` | `off`) and `min_vram` metadata fields as `model.toml`.
 
 ### Reference Details
 
-- `protocol`: `openai-http` (supports `chat`, `embedding`, `rerank`, `tts`, `asr`, `image_generation`), `systemone-http` (supports `decision`), `comfyui-http` (supports `image_generation`, `video_generation`), `sdcpp-http` (supports `image_generation`, `video_generation`), `cli` (schema only).
+- `protocol`:
+  - `openai-http` (`chat`, `embedding`, `rerank`, `tts`, `asr`, `image_generation`)
+  - `comfyui-http` (`image_generation`, `video_generation`)
+  - `sdcpp-http` (`image_generation`, `video_generation`)
+  - `systemone-http` (`decision`)
+  - `cli` (schema-only; not runnable at runtime)
 - `version_scheme`:
   - `semver` (default): standard SemVer versions and requirements.
-  - `llama-build`: versions like `b4500`; comma-separated comparators using `>=`, `>`, `<=`, `<`, `=` (e.g. `>=b4500, <b6000`).
+  - `llama-build`: versions of the form `bNNNN`; comma-separated comparators using `>=`, `>`, `<=`, `<`, or `=` (for example `>=b4500, <b6000`).
+- `[exec]`:
+  - `command` (required, non-empty list of non-blank strings): `command[0]` is the executable program and remaining items are its initial arguments.
+  - `args` (optional list of non-blank strings): appended after `command`, followed by rendered `[params]` flags.
 - `[params.<name>]`:
   - `type`: `integer`, `string`, `boolean`, `enum`, `path`, `list`.
-  - `default` (optional): must match `type`.
+  - `default` (optional): must match `type` (for `enum`, must be listed in `values`).
   - `min` / `max` (optional, `integer` only): `min <= max`.
-  - `values` (required for `enum`, disallowed otherwise): non-empty unique strings.
-  - `flag` (optional): CLI flag emitted before the value (for `boolean`, emitted alone when `true`; for `list`, emitted once per string/integer item; parameters without `flag` are still validated and available in templates).
+  - `values` (required for `enum`, disallowed otherwise): non-empty unique non-blank strings.
+  - `flag` (optional): CLI flag emitted before the value in lexicographical parameter-name order. For `boolean`, `flag` is emitted alone when `true` and omitted when `false`. For `list`, items must be strings or integers and `flag` is emitted once per item. Parameters without `flag` are still type-checked and available via `[engine.config]` in templates.
 - `[lifecycle]` (all optional; numeric fields must be positive integers):
-  - `ready_path`: HTTP GET path polled until 2xx (when omitted, TCP connect readiness is used).
+  - `ready_path`: HTTP `GET` path polled until `2xx` (when omitted, TCP connect readiness on the engine port is used).
   - `ready_timeout_secs`: defaults to `60`.
   - `shutdown_grace_secs`: defaults to `10`.
   - `max_in_flight`: per-model concurrency limit shared across all inference tasks, including generation jobs.
   - `idle_timeout_secs`: idle unload timeout in seconds (disabled when omitted).
-  - `job_retention_secs`: retention window in seconds for terminal generation jobs (`completed`, `failed`, `cancelled`) and their artifacts for both ComfyUI workflow and sd.cpp native jobs; defaults to `86400` when omitted. Expired jobs are cleaned lazily and by `POST /api/v1/prune` or `mc prune`.
+  - `job_retention_secs`: retention window in seconds for terminal generation jobs (`completed`, `failed`, `cancelled`) and their artifacts (ComfyUI and sd.cpp); defaults to `86400` when omitted.
 
 ## `package.toml`
 
@@ -202,6 +243,10 @@ tag = "b5000"
 asset = "llama-b5000-linux-x64.tar.gz"
 sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
+
+- Required for engine packages: `variant`, non-empty `[[provides]]` (unique `engine` entries), and `[source]`.
+- `entrypoint` is optional in the manifest schema but required at installation time; it must be a safe relative path inside the extracted archive and is marked executable (`chmod +x`) during installation.
+- Disallowed on engine packages: `protocol`, `wraps`, `args`, `lifecycle`, `template`.
 
 ### Driver Package (`packages/driver/<name>/<version>.toml`)
 
@@ -233,51 +278,59 @@ url = "https://example.com/releases/example-driver-1.0.0.tar.gz"
 sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
+- Required for driver packages: `protocol`, non-empty `[[wraps]]` (unique `engine` entries, where `version` is a requirement parsed using the wrapped engine's `version_scheme`), and `[source]`.
+- Optional for driver packages: `entrypoint` (required at install time), `args`, `[lifecycle]` (`ready_path`, `ready_timeout_secs`, `shutdown_grace_secs`), `[template]` (relative to `packages/driver/<name>/`), `[requires]`.
+- Disallowed on driver packages: `variant`, `provides`.
+
+### Common Package Metadata (`[requires]`)
+
+`[requires]` accepts optional lists of non-blank strings for `platform` and `runtime`. These fields are validated manifest metadata.
+
 ### Package Sources
 
-| `source.kind` | Required fields | Optional fields |
-| --- | --- | --- |
-| `github-release` | `repo` (`owner/name`), `tag`, `asset`, `sha256` | — |
-| `forgejo-release` | `server`, `repo` (`owner/name`), `tag`, `asset`, `sha256` | — |
-| `https` | `url` (must start with `https://`), `sha256` | — |
-| `local` | `path` | `sha256` |
+| `source.kind` | Required fields | Optional fields | Download / Resolution |
+| --- | --- | --- | --- |
+| `github-release` | `repo` (`owner/name`), `tag`, `asset`, `sha256` | — | `https://github.com/<repo>/releases/download/<tag>/<asset>` |
+| `forgejo-release` | `server`, `repo` (`owner/name`), `tag`, `asset`, `sha256` | — | `<server>/<repo>/releases/download/<tag>/<asset>` |
+| `https` | `url` (must start with `https://`), `sha256` | — | Direct `GET <url>` |
+| `local` | `path` (safe relative path inside the registry root) | `sha256` | Resolved relative to `<registry-root>` |
 
-Supported archive formats: `.zip`, `.tar`, `.tar.gz`/`.tgz`, and `.tar.zst`/`.tzst`.
+Supported archive formats: `.zip`, `.tar`, `.tar.gz`/`.tgz`, and `.tar.zst`/`.tzst`. Archive extraction rejects path traversal and symlinks/hard links escaping the extraction root.
 
 ## Package Resolution Order
 
 When selecting an engine package for a model:
 
-1. Filter to `kind = "engine"` packages providing the target engine whose version satisfies `model.engine.version` and whose `variant` matches `model.engine.variant` (if set).
-2. Rank candidates by:
+1. Filter to `kind = "engine"` packages providing the target engine whose provided version satisfies `model.engine.version` and whose `variant` matches `model.engine.variant` (when set).
+2. Rank candidates in strict priority order:
    1. Variant preference: listed earlier in `engine.prefer` first; unlisted variants last (sorted lexicographically).
    2. Highest engine version (under `engine.version_scheme`).
    3. Highest package SemVer version.
    4. Lexicographical package name.
-3. If `engine.driver` is configured, select the highest-SemVer `kind = "driver"` package matching the driver name, driver SemVer requirement, `engine.protocol`, and a `wraps` entry compatible with the selected engine version.
+3. If `engine.driver` is configured, select the highest-SemVer `kind = "driver"` package matching the driver name, driver SemVer requirement, `engine.protocol`, and a `[[wraps]]` entry compatible with the selected engine version.
 
 ## Command Placeholders and Config Templates
 
 ### Command Placeholders
 
-Unknown `{token}` placeholders are rejected.
+Tokens use `{name}` syntax (lowercase ASCII letters, digits are not part of tokens, `.` and `_` are allowed); any unrecognized `{token}` is rejected.
 
 - **Engine `exec.command` / `exec.args`**:
   - `{engine.bin}`: installed engine entrypoint path
-  - `{model.primary}`: primary model weight blob path (first `.gguf` file in lock, otherwise first locked file)
+  - `{model.primary}`: primary model weight blob path (first `.gguf` file in the lock, otherwise the first locked file)
   - `{model.name}`: model identifier
   - `{host}`: engine loopback host (`127.0.0.1`)
   - `{port}`: engine loopback port
   - `{config}`: rendered engine config file path (only valid when `[template]` is declared)
 - **Driver `args`**:
   - `{host}` / `{port}`: driver service listen address (`127.0.0.1` + service port)
-  - `{engine.host}` / `{engine.port}`: underlying engine address
+  - `{engine.host}` / `{engine.port}`: underlying engine loopback address
   - `{model.name}` / `{model.primary}`: model identifier and primary weight blob path
   - `{config}`: rendered driver config file path (only valid when `[template]` is declared)
 
 ### MiniJinja Config Templates
 
-Templates are rendered with strict undefined variable checking (`UndefinedBehavior::Strict`), auto-escaping disabled, and no file includes. Available template context:
+Templates are rendered with strict undefined variable checking (`UndefinedBehavior::Strict`), auto-escaping disabled (`AutoEscape::None`), and no file includes. Available template context:
 
 ```json
 {
@@ -288,7 +341,8 @@ Templates are rendered with strict undefined variable checking (`UndefinedBehavi
 }
 ```
 
-The `driver` key is omitted when the engine does not use a driver.
+- The `driver` key is omitted when the engine does not use a driver.
+- `config` contains the model's `[engine.config]` entries as-is (it does not pre-populate defaults from `[params]`). Because undefined access is strict, use `config.get("key", default_value)` or `config.key | default(...)` for optional parameters.
 
 ## `$MC_HOME/sources.toml`
 
@@ -304,5 +358,46 @@ ref = "main"
 root = "registry"
 ```
 
+- `id` (required): unique source identifier.
+- `git` (required): non-blank Git repository URL.
 - `ref` (optional): Git branch, tag, or commit to check out.
 - `root` (optional): subdirectory within the repository containing `registry.toml`.
+
+## `model.lock.json`
+
+Written atomically to `$MC_HOME/models/<name>/model.lock.json` on successful `mc pull` or `mc create -f`. Do not edit manually; re-run `mc pull <name>` to refresh.
+
+```json
+{
+  "schema": 1,
+  "model": "example-model",
+  "definition": {
+    "source": "example",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "digest": "sha256:..."
+  },
+  "model_sources": [
+    {
+      "source": { "uri": "file:///path/to/model.gguf" },
+      "revision": null,
+      "files": [
+        { "path": "model.gguf", "digest": "sha256:...", "size": 1024 }
+      ]
+    }
+  ],
+  "engine": {
+    "engine": "llama.cpp",
+    "engine_version": "b5000",
+    "variant": "cpu",
+    "package": {
+      "name": "llama.cpp-cpu",
+      "version": "1.0.0",
+      "digest": "sha256:..."
+    },
+    "driver": null
+  }
+}
+```
+
+- `model.lock.json` pins the definition provenance, resolved weight file digests, and installed engine (and optional driver) package versions and archive digests.
+- `DELETE /api/v1/packages/{kind}/{name}/{version}` refuses to remove any package still referenced by a stored `model.lock.json`.

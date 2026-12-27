@@ -1,10 +1,28 @@
 # HTTP API Reference
 
+[README](../README.md) · [Architecture](architecture.md) · [Configuration & Registry](configuration.md) · **HTTP API**
+
 By default, `mc serve` listens on `http://127.0.0.1:11434`. Non-loopback bindings are refused until authentication is implemented.
+
+## Contents
+
+- [Error Format and Status Codes](#error-format-and-status-codes)
+- [Health and Status](#health-and-status)
+- [Management API (`/api/v1`)](#management-api-apiv1)
+- [Inference API (`/v1`)](#inference-api-v1)
+  - [Speech Synthesis & Extension Fields](#speech-extension-fields)
+  - [System One Decisions](#system-one-decisions)
+- [Image and Video Generation](#image-and-video-generation)
+  - [OpenAI-Compatible Image Generation](#openai-compatible-image-generation)
+  - [ComfyUI Workflow Generation](#comfyui-workflow-generation)
+  - [sd.cpp Native Generation](#sdcpp-native-generation)
+  - [Job Object, Endpoints, SSE, & Cancellation](#job-object-and-statuses)
+  - [Upstream Contracts (ComfyUI & sd.cpp)](#comfyui-upstream-workflow)
+  - [Job Retention and Pruning](#job-retention-and-pruning)
 
 ## Error Format and Status Codes
 
-Non-streaming errors return JSON:
+Non-streaming errors (including unknown routes) return JSON:
 
 ```json
 { "error": "human-readable message" }
@@ -12,11 +30,11 @@ Non-streaming errors return JSON:
 
 | HTTP Status | Meaning |
 | --- | --- |
-| `400 Bad Request` | Malformed request body/query, invalid TOML, or model does not declare the requested inference task. |
-| `404 Not Found` | Resource does not exist or path identifier is invalid. |
-| `409 Conflict` | Resolution failure, missing installed engine/driver, digest mismatch, task/protocol mismatch, or package still referenced by a model lock. |
-| `429 Too Many Requests` | Model `lifecycle.max_in_flight` concurrency limit reached. |
-| `502 Bad Gateway` | Upstream remote source or inference engine error. |
+| `400 Bad Request` | Malformed request body/query, invalid TOML, invalid `older_than_secs`, or model does not declare the requested inference task. |
+| `404 Not Found` | Resource or route does not exist, or path identifier is invalid. |
+| `409 Conflict` | Resolution failure, missing installed engine/driver, digest mismatch, task/protocol mismatch, duplicate source id, or package still referenced by a model lock. |
+| `429 Too Many Requests` | Model `[lifecycle] max_in_flight` concurrency limit reached. |
+| `502 Bad Gateway` | Upstream remote source (Git/HF/ModelScope/HTTP) or inference engine error. |
 | `503 Service Unavailable` | Engine/driver failed to start, timed out waiting for readiness, or crashed. |
 | `500 Internal Server Error` | Unexpected server/filesystem error. |
 
@@ -25,18 +43,22 @@ Non-streaming errors return JSON:
 | Method & Path | Description |
 | --- | --- |
 | `GET /healthz` | Returns `200 OK` with `{"status": "ok"}`. |
-| `GET /api/v1/status` | Returns `{"service": "modelcruise", "version": "...", "api_version": 1}`. |
+| `GET /api/v1/status` | Returns `200 OK` with `{"service": "modelcruise", "version": "...", "api_version": 1}`. |
 
 ## Management API (`/api/v1`)
+
+All JSON management request bodies reject unknown fields.
 
 ### Registry Sources
 
 | Method & Path | Body / Query | Response |
 | --- | --- | --- |
 | `GET /api/v1/sources` | — | `200` `{"sources": [SourceSummary]}` |
-| `POST /api/v1/sources` | `{"id", "git", "ref"?, "root"?}` | `201` `{"source": SourceSummary}` |
+| `POST /api/v1/sources` | `{"id", "git", "ref"?, "root"?}` | `201` `{"source": SourceSummary}` (clones the repository immediately) |
 | `POST /api/v1/sources/{id}/update` | — | `200` `{"source": SourceSummary}` |
 | `DELETE /api/v1/sources/{id}` | — | `200` `{"removed": "<id>"}` |
+
+`SourceSummary` fields: `id`, `git`, `ref`, `root`, `cached` (boolean), `commit`.
 
 ### Engines, Drivers, and Packages
 
@@ -51,23 +73,28 @@ Non-streaming errors return JSON:
 | `GET /api/v1/packages` | — | `200` `{"packages": [InstalledPackage]}` |
 | `DELETE /api/v1/packages/{kind}/{name}/{version}` | `kind` is `engine` or `driver` | `200` `{"removed": "<kind>/<name>/<version>"}` (`409` if referenced by a model lock) |
 
+`InstalledPackage` fields: `kind`, `name`, `version`, `variant`, `provides`, `protocol`, `wraps`, `entrypoint`, `args`, `lifecycle`, `template_target`, `digest`.
+
 ### Models and Running Processes
 
 | Method & Path | Body / Query | Response |
 | --- | --- | --- |
-| `GET /api/v1/models` | — | `200` `{"models": [ModelSummary]}` |
+| `GET /api/v1/models` | — | `200` `{"models": [ModelSummary]}` (installed models with a valid lock) |
 | `POST /api/v1/models` | Raw UTF-8 `model.toml` body | `200` `{"name": "<model>"}` (stores `model.toml` and clears any stale lock) |
-| `GET /api/v1/models/{name}` | — | `200` `{"name", "installed", "definition", "lock"}` |
-| `DELETE /api/v1/models/{name}` | — | `200` `{"removed": "<name>"}` |
-| `POST /api/v1/models/pull` | `{"name", "definition"?: "catalog" \| "stored"}`; query `?dry_run=true\|false` | Dry run: `200` JSON pull plan. Normal: `200` `application/x-ndjson` event stream. |
+| `GET /api/v1/models/{name}` | — | `200` `{"name", "installed", "definition", "lock"}` (works for both installed and uninstalled catalog models) |
+| `DELETE /api/v1/models/{name}` | — | `200` `{"removed": "<name>"}` (removes the model directory; shared blobs are kept) |
+| `POST /api/v1/models/pull` | `{"name", "definition"?: "catalog" \| "stored"}` (defaults to `"catalog"`); query `?dry_run=true\|false` | Dry run: `200` JSON pull plan. Normal: `200` `application/x-ndjson` event stream. |
 | `POST /api/v1/models/{name}/load` | — | `200` `{"model", "pid", "port", "driver"?: {"name", "version", "pid", "port"}}` |
 | `POST /api/v1/models/{name}/unload` | — | `200` `{"unloaded": "<name>"}` |
 | `GET /api/v1/ps` | — | `200` `{"models": [ProcessSummary]}` |
 | `POST /api/v1/prune` | optional `{"older_than_secs"?: positive integer}` | `200` `{"removed": ["<job-id>", ...]}` (prunes terminal jobs and their artifacts; `400` when `older_than_secs` is `0`) |
 
+- `ModelSummary` fields: `name`, `engine`, `engine_version`, `variant`, `package`, `package_version`.
+- `ProcessSummary` fields: `name`, `pid`, `port`, `engine`, `engine_version`, `variant`, `package`, `package_version`, and optional `driver` (`{"name", "version", "pid", "port"}`).
+
 #### Pull NDJSON Events
 
-Errors before downloading begins (validation, missing engine/driver, source resolution failure) return a standard JSON `4xx`/`5xx` response. Once streaming starts (`application/x-ndjson`), each line is one JSON object with an `event` field:
+Errors before downloading begins (validation, missing installed engine/driver, task/protocol mismatch, source resolution failure) return a standard JSON `4xx`/`5xx` response. Once streaming starts (`application/x-ndjson`), each line is one JSON object with an `event` field:
 
 - `{"event": "file_start", "path": "...", "size": 123, "sha256": "..."}`
 - `{"event": "progress", "path": "...", "downloaded": 64, "total": 123}`
@@ -77,7 +104,9 @@ Errors before downloading begins (validation, missing engine/driver, source reso
 
 ## Inference API (`/v1`)
 
-All inference routes except `POST /v1/audio/transcriptions` require a JSON object body containing a non-empty string `"model"` field. `POST /v1/audio/transcriptions` requires a `multipart/form-data` body with a non-empty `model` form field and forwards the original multipart payload and `Content-Type` unchanged. The default request-body limit is not enforced for `POST /v1/audio/transcriptions` or `POST /v1/audio/speech`; upstream limits still apply. ComfyUI generation routes require a `workflow` object; sd.cpp generation routes require a JSON object whose remaining fields are sd.cpp native request fields. If the model is installed but not currently loaded, the server loads it automatically before forwarding. Upstream HTTP status codes and `Content-Type` headers (including `text/event-stream` for SSE, audio response types, and OpenAI image responses) are forwarded directly for `openai-http` and `systemone-http` routes; ComfyUI and sd.cpp generation routes return the job responses documented below.
+All inference routes except `POST /v1/audio/transcriptions` require a JSON object body containing a non-empty string `"model"` field. `POST /v1/audio/transcriptions` requires a `multipart/form-data` body with a non-empty `model` form field and forwards the original multipart payload and `Content-Type` unchanged. The default Axum request-body limit is disabled for `POST /v1/audio/transcriptions` and `POST /v1/audio/speech`; upstream limits still apply.
+
+If the target model is installed but not currently loaded, the server loads it automatically before forwarding (without implicitly downloading packages or weights). Upstream HTTP status codes and `Content-Type` headers (including `text/event-stream` for SSE, audio response types, and OpenAI image responses) are forwarded directly for `openai-http` and `systemone-http` routes; ComfyUI and sd.cpp generation routes return the job responses documented below.
 
 | Method & Path | Required Model Task | Upstream Protocol & Path | Notes |
 | --- | --- | --- | --- |
@@ -94,7 +123,7 @@ All inference routes except `POST /v1/audio/transcriptions` require a JSON objec
 | `POST /v1/decisions` | `decision` | `systemone-http` -> `/v1/systemone` | System One decisions (`state` + `questions` of kind `noul`, `choice`, `score` -> `answers`). |
 | `POST /v1/systemone` | `decision` | `systemone-http` -> `/v1/systemone` | Alias of `POST /v1/decisions`. |
 
-For `POST /v1/audio/transcriptions`, send `multipart/form-data` with a non-empty `model` field such as `example-asr` and the audio `file` field; the upstream response body is forwarded unchanged.
+For `POST /v1/audio/transcriptions`, send `multipart/form-data` with a non-empty `model` field (such as `example-asr`) and the audio `file` field; the upstream response body is forwarded unchanged.
 
 Example speech synthesis request (`POST /v1/audio/speech`):
 
@@ -299,7 +328,7 @@ Job records are persisted atomically under `$MC_HOME/jobs/<id>/job.json` and art
 | `GET /v1/jobs/{id}` | `200` Job JSON, or `404` when the job does not exist. |
 | `GET /v1/jobs/{id}/events` | `200` `text/event-stream` with Job JSON snapshots until the job reaches a terminal status. |
 | `POST /v1/jobs/{id}/cancel` | Requests cancellation and returns `200` Job JSON. Cancelling an already terminal job is idempotent and returns its current record. |
-| `GET /v1/jobs/{id}/files/{index}` | Returns the raw artifact bytes with its `Content-Type` and an `inline` `Content-Disposition`; `404` for an unknown job or file index. |
+| `GET /v1/jobs/{id}/files/{index}` | Returns the raw artifact bytes with its `Content-Type` and `Content-Disposition: inline; filename="<sanitized>"`; `404` for an unknown job or file index. |
 
 #### Job SSE Events
 
