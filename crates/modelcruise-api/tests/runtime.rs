@@ -197,6 +197,22 @@ fn handle(mut stream: TcpStream, alias: &str, state: &StubState) -> std::io::Res
             write_response(&mut stream, 400, "application/json", b"{\"error\":\"missing model\"}")?;
             return Ok(());
         }
+        if text.contains("\"task_type\":\"Base\"") {
+            let intact = body.len() > 2 * 1024 * 1024
+                && text.contains("\"voice\":{\"id\":\"voice_example\"}")
+                && text.contains("\"ref_text\":\"reference transcript\"")
+                && text.contains("\"ref_audio\":\"data:audio/wav;base64,")
+                && text.contains("\"nested\":{")
+                && text.contains("\"items\":[\"alpha\",{\"label\":\"beta\"}]")
+                && text.contains("\"enabled\":true")
+                && text.contains("\"count\":42");
+            if !intact {
+                write_response(&mut stream, 400, "application/json", b"{\"error\":\"extensions altered\"}")?;
+                return Ok(());
+            }
+            write_response(&mut stream, 200, "audio/mpeg", b"ID3tts-extensions")?;
+            return Ok(());
+        }
         let payload = format!("ID3{}", alias);
         write_response(&mut stream, 200, "audio/mpeg", payload.as_bytes())?;
         return Ok(());
@@ -1146,6 +1162,46 @@ async fn speech_and_transcription_endpoints_forward_to_upstream() {
         let response = app.post(&uri, Body::empty()).await;
         assert_eq!(response.status, StatusCode::OK);
     }
+}
+
+#[tokio::test]
+async fn speech_accepts_extension_fields_and_large_reference_audio() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let app = open_runtime_app(temp);
+    pull_model(&app, "tts-model").await;
+
+    let reference_audio = format!("data:audio/wav;base64,{}", "A".repeat(2_600_000));
+    assert!(reference_audio.len() > 2_500_000);
+    let body = json!({
+        "model": "tts-model",
+        "input": "hello with reference audio",
+        "voice": {"id": "voice_example"},
+        "task_type": "Base",
+        "ref_audio": reference_audio,
+        "ref_text": "reference transcript",
+        "nested": {"items": ["alpha", {"label": "beta"}]},
+        "enabled": true,
+        "count": 42,
+    });
+    let payload = serde_json::to_vec(&body).expect("encode speech body");
+    assert!(payload.len() > 2 * 1024 * 1024);
+
+    let response = app
+        .send(
+            Method::POST,
+            "/v1/audio/speech",
+            Some("application/json"),
+            Body::from(payload),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some("audio/mpeg"));
+    assert_eq!(response.body, b"ID3tts-extensions");
+
+    let response = app
+        .post("/api/v1/models/tts-model/unload", Body::empty())
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
 }
 
 #[tokio::test]

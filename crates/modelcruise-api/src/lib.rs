@@ -49,7 +49,10 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
-        .route("/v1/audio/speech", post(speech))
+        .route(
+            "/v1/audio/speech",
+            post(speech).layer(DefaultBodyLimit::disable()),
+        )
         .route(
             "/v1/audio/transcriptions",
             post(transcriptions).layer(DefaultBodyLimit::disable()),
