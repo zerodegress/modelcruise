@@ -77,14 +77,14 @@ Errors before downloading begins (validation, missing engine/driver, source reso
 
 ## Inference API (`/v1`)
 
-All inference routes except `POST /v1/audio/transcriptions` require a JSON object body containing a non-empty string `"model"` field. `POST /v1/audio/transcriptions` requires a `multipart/form-data` body with a non-empty `model` form field and forwards the original multipart payload and `Content-Type` unchanged. ComfyUI generation routes require a `workflow` object; sd.cpp generation routes require a JSON object whose remaining fields are sd.cpp native request fields. If the model is installed but not currently loaded, the server loads it automatically before forwarding. Upstream HTTP status codes and `Content-Type` headers (including `text/event-stream` for SSE, audio response types, and OpenAI image responses) are forwarded directly for `openai-http` and `systemone-http` routes; ComfyUI and sd.cpp generation routes return the job responses documented below.
+All inference routes except `POST /v1/audio/transcriptions` require a JSON object body containing a non-empty string `"model"` field. `POST /v1/audio/transcriptions` requires a `multipart/form-data` body with a non-empty `model` form field and forwards the original multipart payload and `Content-Type` unchanged. The default request-body limit is not enforced for `POST /v1/audio/transcriptions` or `POST /v1/audio/speech`; upstream limits still apply. ComfyUI generation routes require a `workflow` object; sd.cpp generation routes require a JSON object whose remaining fields are sd.cpp native request fields. If the model is installed but not currently loaded, the server loads it automatically before forwarding. Upstream HTTP status codes and `Content-Type` headers (including `text/event-stream` for SSE, audio response types, and OpenAI image responses) are forwarded directly for `openai-http` and `systemone-http` routes; ComfyUI and sd.cpp generation routes return the job responses documented below.
 
 | Method & Path | Required Model Task | Upstream Protocol & Path | Notes |
 | --- | --- | --- | --- |
 | `POST /v1/chat/completions` | `chat` | `openai-http` -> `/v1/chat/completions` | Supports SSE streaming when `"stream": true`. |
 | `POST /v1/embeddings` | `embedding` | `openai-http` -> `/v1/embeddings` | OpenAI-compatible embeddings payload. |
 | `POST /v1/rerank` | `rerank` | `openai-http` -> `/v1/rerank` | Document reranking payload. |
-| `POST /v1/audio/speech` | `tts` | `openai-http` -> `/v1/audio/speech` | JSON speech synthesis payload; upstream audio response bytes and `Content-Type` are forwarded. |
+| `POST /v1/audio/speech` | `tts` | `openai-http` -> `/v1/audio/speech` | JSON speech synthesis payload; only `model` is read for routing and stays in the forwarded body. All additional JSON fields, including a `voice` object and upstream-specific fields, are forwarded unchanged. Upstream audio response bytes and `Content-Type` are forwarded. |
 | `POST /v1/audio/transcriptions` | `asr` | `openai-http` -> `/v1/audio/transcriptions` | `multipart/form-data` with a non-empty `model` field and audio payload (for example `file`); original payload and `Content-Type` are forwarded. |
 | `POST /v1/images/generations` | `image_generation` | `openai-http` -> `/v1/images/generations` | OpenAI-compatible image request (`model` plus upstream fields such as `prompt`, `size`, `n`). Synchronous passthrough of the upstream status, `Content-Type`, and body; no job is created and `Prefer` is not interpreted. |
 | `POST /v1/comfyui/images/generations` | `image_generation` | `comfyui-http` job workflow | Requires a `workflow` object. Returns `202 Accepted` with a Job and `Location: /v1/jobs/<id>`. |
@@ -94,13 +94,52 @@ All inference routes except `POST /v1/audio/transcriptions` require a JSON objec
 | `POST /v1/decisions` | `decision` | `systemone-http` -> `/v1/systemone` | System One decisions (`state` + `questions` of kind `noul`, `choice`, `score` -> `answers`). |
 | `POST /v1/systemone` | `decision` | `systemone-http` -> `/v1/systemone` | Alias of `POST /v1/decisions`. |
 
+For `POST /v1/audio/transcriptions`, send `multipart/form-data` with a non-empty `model` field such as `example-asr` and the audio `file` field; the upstream response body is forwarded unchanged.
+
 Example speech synthesis request (`POST /v1/audio/speech`):
 
 ```json
 { "model": "example-tts", "input": "Hello", "voice": "alloy", "response_format": "mp3" }
 ```
 
-For `POST /v1/audio/transcriptions`, send `multipart/form-data` with a non-empty `model` field such as `example-asr` and the audio `file` field; the upstream response body is forwarded unchanged.
+### Speech extension fields
+
+Only the top-level `model` field is read for routing, and it remains in the forwarded JSON body. Every other JSON field is opaque passthrough: ModelCruise does not validate, filter, rename, or type-coerce it, and nested objects and arrays are preserved. There is no portable cross-vendor schema for inline voice cloning or voice design; whether a request works depends on the upstream engine and model supporting the exact fields. Voice creation, registration, and storage are upstream responsibilities.
+
+For example, OpenAI's Speech API accepts `voice` as a built-in voice name or a saved custom-voice object:
+
+```json
+{ "model": "example-tts", "input": "Hello", "voice": { "id": "voice_example" } }
+```
+
+ModelCruise does not provide OpenAI's `POST /v1/audio/voices` voice-creation API. In OpenAI's API, `instructions` is style/delivery control, not voice design; some upstreams reuse `instructions` with a model-specific `task_type`.
+
+The following are upstream-specific examples, not ModelCruise standards. vLLM-Omni and SGLang-Omni Qwen3-TTS deployments use a top-level `task_type`: a `Base` checkpoint can accept reference audio for voice cloning:
+
+```json
+{
+  "model": "example-tts",
+  "input": "Hello",
+  "task_type": "Base",
+  "ref_audio": "https://example.com/reference.wav",
+  "ref_text": "Reference transcript"
+}
+```
+
+`ref_audio` may be an HTTPS URL or a data URL where the upstream supports it. Voice design uses `task_type` `"VoiceDesign"` with `instructions` as the voice description and requires a VoiceDesign checkpoint:
+
+```json
+{
+  "model": "example-tts",
+  "input": "Hello",
+  "task_type": "VoiceDesign",
+  "instructions": "A calm, low-pitched narrator."
+}
+```
+
+Other upstreams use different, non-interchangeable field names, such as `speaker_ref_b64` and `speaker_ref_text` in llama.cpp or `input_references` in OpenRouter. With the Python OpenAI SDK, extra fields can be supplied through the `extra_body` argument and are sent as top-level JSON fields on the wire; `extra_body` itself is not an HTTP JSON field. Multipart-only upstream voice-cloning endpoints cannot be used through this JSON route; reference audio must be supplied inside the JSON payload (an HTTPS URL or base64/data URL where the upstream supports it). The default request-body limit is disabled for `POST /v1/audio/speech`, so large JSON payloads are accepted; upstream size limits still apply.
+
+### System One decisions
 
 Example System One decision request (`state` may be any text or JSON value; `questions` is an object keyed by question id):
 

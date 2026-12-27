@@ -17,7 +17,7 @@ ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多�
   - 引擎可选配置 `[lifecycle] idle_timeout_secs`（正整数秒；默认禁用），自动卸载闲置模型且不中断在途或流式推理请求；下一次推理请求到来时自动重新加载。
   - 引擎可选配置 `[lifecycle] max_in_flight`，按模型限制总并发推理请求数（在 `chat`、`embedding`、`rerank`、`tts`、`asr`、`image_generation`、`video_generation`、`decision` 之间共享），达到上限时返回 HTTP `429`。
 - **推理与管理 HTTP API**：
-  - 基于 `openai-http` 提供 `POST /v1/chat/completions`（支持 SSE 流式）、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/audio/speech`（JSON）、`POST /v1/audio/transcriptions`（`multipart/form-data`）与 `POST /v1/images/generations`（同步图像透传）。
+  - 基于 `openai-http` 提供 `POST /v1/chat/completions`（支持 SSE 流式）、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/audio/speech`（JSON）、`POST /v1/audio/transcriptions`（`multipart/form-data`）与 `POST /v1/images/generations`（同步图像透传）。语音 JSON 请求不受默认请求体大小限制，会原样转发上游特定扩展字段；声音克隆与声音设计取决于上游支持。
   - 基于 `systemone-http` 提供 `POST /v1/decisions`（别名 `POST /v1/systemone`）System One 判别接口，传入 `state` 与 `questions`（`noul`、`choice`、`score`）并返回 `answers`。
   - 基于 `comfyui-http` 提供 ComfyUI 工作流图像与视频生成接口 `POST /v1/comfyui/images/generations` 与 `POST /v1/comfyui/videos/generations`，基于 `sdcpp-http` 提供 sd.cpp 原生图像与视频生成接口 `POST /v1/sdcpp/images/generations` 与 `POST /v1/sdcpp/videos/generations`，均支持持久化作业、`GET /v1/jobs/{id}/events` 的 SSE 进度流、取消与产物下载。
   - 严格任务门控：模型未声明所请求任务时推理返回 HTTP `400`；拉取与加载时若模型任务不被引擎任务和协议支持则返回 HTTP `409`。

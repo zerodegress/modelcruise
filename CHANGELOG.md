@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Changed
+
+- **Speech synthesis extension fields**: `POST /v1/audio/speech` accepts large JSON payloads without the default request-body limit and forwards upstream-specific extension fields unchanged, including vendor voice-cloning/voice-design fields and saved custom-voice objects such as `{"id": "voice_example"}`. Voice cloning and voice design still depend on the upstream engine and model.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added
