@@ -1,5 +1,8 @@
 # ModelCruise
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Rust: stable (Edition 2024)](https://img.shields.io/badge/Rust-stable%20%28Edition%202024%29-orange.svg)](rust-toolchain.toml)
+
 English | [中文](README_ZH.md)
 
 ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axum`, `tokio`, `clap`). Models, engines, and installable engine/driver packages are defined in strict TOML manifests and distributed through Git registries, with the filesystem as the single source of truth—no database required.
@@ -10,7 +13,7 @@ ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axu
 
 - **Git registries & offline linting**: Manage Git registry sources (`mc source add/list/update/remove`), load a local registry (`--registry`, `MC_REGISTRY`, or `./registry.toml`), and validate registries offline with `mc source lint`.
 - **Unified model sources & content-addressed blobs**: Pull weights from `hf://`, `ms://`, `https://`, and `file:///` URIs with glob filtering, SHA-256 verification, deduplicated blob storage, and reproducible `model.lock.json` locks.
-- **Explicit engine & external driver packages**: Install, inspect, and remove engine and driver packages (`mc engine`, `mc driver`, `mc package`). Package removal is refused while referenced by a stored `model.lock.json`.
+- **Explicit engine & external driver packages**: Install, inspect, and remove engine and driver packages (`mc engine`, `mc driver`, `mc package`). Packages and weights are never downloaded implicitly during `load` or inference, and package removal is refused while referenced by a stored `model.lock.json`.
 - **Process group supervision & config templates**: Supervise engine and driver processes together with automatic cleanup on unload, crash, or shutdown; render strict MiniJinja config templates at runtime and pass them via `{config}`.
 - **Idle unloading & concurrency limits**:
   - Optional `[lifecycle] idle_timeout_secs` (positive integer; disabled by default) automatically unloads idle models without interrupting in-flight requests, SSE streams, or active generation jobs, and reloads on the next inference request.
@@ -34,40 +37,59 @@ ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axu
 
 > Speech JSON requests (`POST /v1/audio/speech`) have no default request-body limit and forward upstream-specific extension fields unchanged; voice cloning and voice design depend on upstream engine and model support.
 
-### Current Limitations
+## Roadmap
 
-- **Loopback only**: `mc serve` refuses non-loopback bind addresses until authentication is implemented.
-- **Schema-only `cli` protocol**: All schema-defined tasks are runnable via the four HTTP protocols above; `cli` remains schema-only.
-- **Non-chat tasks are HTTP-only**: `mc run` supports `chat` only.
-- **Explicit installation**: Packages and weights are never downloaded implicitly during `load` or inference.
+ModelCruise is under active development. Upcoming milestones and current limitations:
+
+- [ ] **Authentication & non-loopback serving**: Add API authentication so `mc serve` can safely bind beyond loopback (`127.0.0.1` / `::1`, currently enforced).
+- [ ] **Broader protocol & engine support**: Implement runnable execution for the currently schema-only `cli` protocol and expand support for additional engine protocols.
+- [ ] **Multi-task CLI execution**: Extend `mc run` beyond `chat` to additional tasks (non-chat tasks are currently HTTP-only).
 
 ## Quick Start
 
-Requires Rust stable (edition 2024, see [rust-toolchain.toml](rust-toolchain.toml)) on Unix-like systems.
+Supported on Unix-like systems. Building from source requires Rust stable (edition 2024, see [rust-toolchain.toml](rust-toolchain.toml)).
 
-### Build & Start the Server
+### Installation
+
+Install the `mc` CLI and daemon via [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) (prebuilt binary when available) or `cargo install`:
 
 ```sh
-cargo build -p modelcruise-cli
-./target/debug/mc serve [--host 127.0.0.1] [--port 11434] [--registry path/to/registry]
+# Prebuilt binary via cargo-binstall
+cargo binstall modelcruise-cli
+
+# Or compile and install from crates.io
+cargo install modelcruise-cli
+```
+
+To build from a local checkout instead:
+
+```sh
+cargo build --release -p modelcruise-cli
+# Binary path: ./target/release/mc
+```
+
+### Start the Server
+
+```sh
+mc serve [--host 127.0.0.1] [--port 11434] [--registry path/to/registry]
 ```
 
 ### End-to-End Workflow
 
 ```sh
 # 1. Register a Git registry (skip if using --registry or ./registry.toml)
-./target/debug/mc source add example https://example.com/registry.git
+mc source add example https://example.com/registry.git
 
 # 2. Explicitly install the required engine (and driver, if the engine declares one)
-./target/debug/mc engine install example-engine
+mc engine install example-engine
 
 # 3. Preview the resolution plan, then pull and lock model weights
-./target/debug/mc pull example-model --dry-run
-./target/debug/mc pull example-model
+mc pull example-model --dry-run
+mc pull example-model
 
 # 4. Load the model and run a single-turn chat (or call the HTTP API directly)
-./target/debug/mc load example-model
-./target/debug/mc run example-model --prompt "Hello"
+mc load example-model
+mc run example-model --prompt "Hello"
 ```
 
 ### Environment Variables

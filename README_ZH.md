@@ -1,5 +1,8 @@
 # ModelCruise
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Rust: stable (Edition 2024)](https://img.shields.io/badge/Rust-stable%20%28Edition%202024%29-orange.svg)](rust-toolchain.toml)
+
 [English](README.md) | 中文
 
 ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多引擎模型运行时。模型、引擎以及可安装的引擎/驱动包均通过严格的 TOML 清单定义，并借助 Git registry 分发；项目不依赖数据库，以文件系统作为唯一事实来源。
@@ -10,7 +13,7 @@ ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多�
 
 - **Git registry 与离线 Lint**：管理 Git registry 源（`mc source add/list/update/remove`），支持本地 registry（`--registry`、`MC_REGISTRY` 或当前目录下的 `./registry.toml`），并可通过 `mc source lint` 进行离线校验。
 - **统一模型源与内容寻址存储**：支持从 `hf://`、`ms://`、`https://` 和 `file:///` URI 拉取权重，提供 glob 文件过滤、SHA-256 校验、去重 blob 存储与可复现的 `model.lock.json` 锁定。
-- **显式引擎与外部 Driver 包管理**：通过 `mc engine`、`mc driver`、`mc package` 安装、查看和删除包。当已保存的 `model.lock.json` 引用某个包时，拒绝删除该包。
+- **显式引擎与外部 Driver 包管理**：通过 `mc engine`、`mc driver`、`mc package` 安装、查看和删除包。`load` 和推理请求不会隐式联网下载包或模型权重；当已保存的 `model.lock.json` 引用某个包时，拒绝删除该包。
 - **进程组监督与配置模板**：将引擎与 driver 作为进程组统一监督，在卸载、崩溃或服务关闭时一并清理；运行时渲染严格的 MiniJinja 配置模板并通过 `{config}` 占位符传给命令。
 - **闲置卸载与并发限制**：
   - 引擎可选配置 `[lifecycle] idle_timeout_secs`（正整数秒；默认禁用），自动卸载闲置模型且不中断在途请求、SSE 流式响应或活跃生成作业；下一次推理请求到来时自动重新加载。
@@ -34,40 +37,59 @@ ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多�
 
 > 语音合成 JSON 请求（`POST /v1/audio/speech`）不受默认请求体大小限制，并会原样转发上游特定扩展字段；声音克隆与声音设计取决于上游引擎与模型的支持。
 
-### 当前限制
+## 路线图
 
-- **仅允许回环地址**：在鉴权实现前，`mc serve` 拒绝绑定非回环地址。
-- **`cli` 协议仅限 Schema 定义**：Schema 中定义的全部任务均可通过上述四种 HTTP 协议运行；`cli` 仍仅限 Schema 定义。
-- **非对话任务仅限 HTTP**：`mc run` 仅支持 `chat`。
-- **显式安装**：`load` 和推理请求不会隐式联网下载包或模型权重。
+ModelCruise 正在积极开发中，以下是近期规划与当前限制：
+
+- [ ] **鉴权与非回环地址绑定**：实现 API 鉴权，使 `mc serve` 可安全绑定非回环地址（当前强制仅允许回环地址）。
+- [ ] **更多协议与引擎支持**：为当前仅限 Schema 定义的 `cli` 协议补充运行时执行支持，并扩展更多引擎协议。
+- [ ] **多任务 CLI 执行**：将 `mc run` 从仅支持 `chat` 扩展至更多任务（非对话任务当前仅支持 HTTP 接口）。
 
 ## 快速开始
 
-需要类 Unix 环境下的 Rust stable 工具链（edition 2024，参见 [rust-toolchain.toml](rust-toolchain.toml)）。
+支持类 Unix 系统。从源码构建需要 Rust stable 工具链（edition 2024，参见 [rust-toolchain.toml](rust-toolchain.toml)）。
 
-### 构建并启动服务
+### 安装
+
+通过 [cargo-binstall](https://github.com/cargo-bins/cargo-binstall)（有预编译产物时直接下载）或 `cargo install` 安装 `mc` 客户端与服务端二进制：
 
 ```sh
-cargo build -p modelcruise-cli
-./target/debug/mc serve [--host 127.0.0.1] [--port 11434] [--registry path/to/registry]
+# 通过 cargo-binstall 安装预编译二进制
+cargo binstall modelcruise-cli
+
+# 或通过 crates.io 从源码编译安装
+cargo install modelcruise-cli
+```
+
+如需从本地仓库构建：
+
+```sh
+cargo build --release -p modelcruise-cli
+# 生成的二进制路径：./target/release/mc
+```
+
+### 启动服务
+
+```sh
+mc serve [--host 127.0.0.1] [--port 11434] [--registry path/to/registry]
 ```
 
 ### 端到端使用流程
 
 ```sh
 # 1. 注册 Git registry 源（若启动时使用 --registry 或 ./registry.toml 可跳过）
-./target/debug/mc source add example https://example.com/registry.git
+mc source add example https://example.com/registry.git
 
 # 2. 显式安装所需引擎（若引擎声明了 driver，则同样先安装 driver）
-./target/debug/mc engine install example-engine
+mc engine install example-engine
 
 # 3. 预览解析计划，然后拉取并锁定模型权重
-./target/debug/mc pull example-model --dry-run
-./target/debug/mc pull example-model
+mc pull example-model --dry-run
+mc pull example-model
 
 # 4. 加载模型并发起单轮对话（或直接调用 HTTP API）
-./target/debug/mc load example-model
-./target/debug/mc run example-model --prompt "Hello"
+mc load example-model
+mc run example-model --prompt "Hello"
 ```
 
 ### 环境变量
