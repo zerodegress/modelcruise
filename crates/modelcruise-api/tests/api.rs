@@ -1218,6 +1218,26 @@ async fn create_then_pull_stored_model_and_list_show_delete() {
             }],
         })
     );
+    let response = app.get("/v1/models").await;
+    assert_eq!(response.status, StatusCode::OK);
+    let openai_list = response.json();
+    assert_eq!(openai_list["object"], "list");
+    let data = openai_list["data"].as_array().unwrap();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0]["id"], "stored-model");
+    assert_eq!(data[0]["object"], "model");
+    assert_eq!(data[0]["owned_by"], "modelcruise");
+    assert!(data[0]["created"].as_u64().unwrap() > 0);
+    let response = app.get("/v1/models/stored-model").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), data[0]);
+    app.get("/v1/models/missing-model")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+    app.get("/v1/models/Bad")
+        .await
+        .assert_error(StatusCode::NOT_FOUND);
+
     let response = app.get("/api/v1/models/stored-model").await;
     assert_eq!(response.status, StatusCode::OK);
     let detail = response.json();
@@ -1233,4 +1253,7 @@ async fn create_then_pull_stored_model_and_list_show_delete() {
         .assert_error(StatusCode::NOT_FOUND);
     let response = app.get("/api/v1/models").await;
     assert_eq!(response.json(), json!({"models": []}));
+    let response = app.get("/v1/models").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!({"object": "list", "data": []}));
 }

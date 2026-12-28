@@ -35,6 +35,7 @@ pub use crate::jobs::JobStatus;
 pub use crate::jobs::JobSubscription;
 pub use crate::models::ModelDetail;
 pub use crate::models::ModelSummary;
+pub use crate::models::OpenAiModel;
 pub use crate::pull::DefinitionMode;
 pub use crate::pull::PullPlanDriver;
 pub use crate::pull::PullPlanEngine;

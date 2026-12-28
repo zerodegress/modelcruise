@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use futures_util::{StreamExt, stream};
 use modelcruise_app::{
-    AppError, DefinitionMode, InferenceResponse, InstalledPackage, Job, ModelSummary,
+    AppError, DefinitionMode, InferenceResponse, InstalledPackage, Job, ModelSummary, OpenAiModel,
     ProcessSummary, Service, SourceEntry, SourceSummary, Task, is_valid_identifier,
 };
 use serde::de::DeserializeOwned;
@@ -46,6 +46,8 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/api/v1/models/{name}/unload", post(unload_model))
         .route("/api/v1/ps", get(ps))
         .route("/api/v1/prune", post(prune))
+        .route("/v1/models", get(list_openai_models))
+        .route("/v1/models/{model}", get(show_openai_model))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
@@ -251,6 +253,12 @@ struct PackagesResponse {
 #[derive(Debug, Serialize)]
 struct ModelsResponse {
     models: Vec<ModelSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiModelsResponse {
+    object: &'static str,
+    data: Vec<OpenAiModel>,
 }
 
 #[derive(Debug, Serialize)]
@@ -462,6 +470,26 @@ async fn unload_model(
 async fn ps(State(state): State<AppState>) -> Result<Response, ApiError> {
     let models = state.service.ps().await;
     json_response(StatusCode::OK, &PsResponse { models })
+}
+
+async fn list_openai_models(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let data = state.service.list_openai_models()?;
+    json_response(
+        StatusCode::OK,
+        &OpenAiModelsResponse {
+            object: "list",
+            data,
+        },
+    )
+}
+
+async fn show_openai_model(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let name = identifier_param(path, "model")?;
+    let model = state.service.show_openai_model(&name)?;
+    json_response(StatusCode::OK, &model)
 }
 
 async fn chat_completions(
