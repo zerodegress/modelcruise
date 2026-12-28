@@ -149,6 +149,9 @@ prefer = ["cuda", "rocm", "metal", "cpu"]
 command = ["{engine.bin}", "-m", "{model.primary}", "--host", "{host}", "--port", "{port}"]
 args = ["--alias", "{model.name}"]
 
+[exec.env]
+CUDA_VISIBLE_DEVICES = "0"
+
 [params.ctx_size]
 type = "integer"
 default = 4096
@@ -203,6 +206,7 @@ min_vram = "4GiB"
 - `[exec]`:
   - `command` (required, non-empty list of non-blank strings): `command[0]` is the executable program and remaining items are its initial arguments.
   - `args` (optional list of non-blank strings): appended after `command`, followed by rendered `[params]` flags.
+  - `env` (optional table of string keys/values): startup environment variables passed to the engine process (overlaying the server environment). Keys must match `^[A-Za-z_][A-Za-z0-9_]*$`; values may be empty, must not contain NUL bytes, and support engine `{...}` placeholders.
 - `[params.<name>]`:
   - `type`: `integer`, `string`, `boolean`, `enum`, `path`, `list`.
   - `default` (optional): must match `type` (for `enum`, must be listed in `values`).
@@ -246,7 +250,7 @@ sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 - Required for engine packages: `variant`, non-empty `[[provides]]` (unique `engine` entries), and `[source]`.
 - `entrypoint` is optional in the manifest schema but required at installation time; it must be a safe relative path inside the extracted archive and is marked executable (`chmod +x`) during installation.
-- Disallowed on engine packages: `protocol`, `wraps`, `args`, `lifecycle`, `template`.
+- Disallowed on engine packages: `protocol`, `wraps`, `args`, `env`, `lifecycle`, `template`.
 
 ### Driver Package (`packages/driver/<name>/<version>.toml`)
 
@@ -279,7 +283,7 @@ sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
 - Required for driver packages: `protocol`, non-empty `[[wraps]]` (unique `engine` entries, where `version` is a requirement parsed using the wrapped engine's `version_scheme`), and `[source]`.
-- Optional for driver packages: `entrypoint` (required at install time), `args`, `[lifecycle]` (`ready_path`, `ready_timeout_secs`, `shutdown_grace_secs`), `[template]` (relative to `packages/driver/<name>/`), `[requires]`.
+- Optional for driver packages: `entrypoint` (required at install time), `args`, `env` (startup environment variables overlaying the server environment; keys must match `^[A-Za-z_][A-Za-z0-9_]*$`, values may be empty, must not contain NUL bytes, and support driver `{...}` placeholders), `[lifecycle]` (`ready_path`, `ready_timeout_secs`, `shutdown_grace_secs`), `[template]` (relative to `packages/driver/<name>/`), `[requires]`.
 - Disallowed on driver packages: `variant`, `provides`.
 
 ### Common Package Metadata (`[requires]`)
@@ -315,14 +319,14 @@ When selecting an engine package for a model:
 
 Tokens use `{name}` syntax (lowercase ASCII letters, digits are not part of tokens, `.` and `_` are allowed); any unrecognized `{token}` is rejected.
 
-- **Engine `exec.command` / `exec.args`**:
+- **Engine `exec.command` / `exec.args` / `exec.env`**:
   - `{engine.bin}`: installed engine entrypoint path
   - `{model.primary}`: primary model weight blob path (first `.gguf` file in the lock, otherwise the first locked file)
   - `{model.name}`: model identifier
   - `{host}`: engine loopback host (`127.0.0.1`)
   - `{port}`: engine loopback port
   - `{config}`: rendered engine config file path (only valid when `[template]` is declared)
-- **Driver `args`**:
+- **Driver `args` / `env`**:
   - `{host}` / `{port}`: driver service listen address (`127.0.0.1` + service port)
   - `{engine.host}` / `{engine.port}`: underlying engine loopback address
   - `{model.name}` / `{model.primary}`: model identifier and primary weight blob path

@@ -14,7 +14,7 @@ ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多�
 - **Git registry 与离线 Lint**：管理 Git registry 源（`mc source add/list/update/remove`），支持本地 registry（`--registry`、`MC_REGISTRY` 或当前目录下的 `./registry.toml`），并可通过 `mc source lint` 进行离线校验。
 - **统一模型源与内容寻址存储**：支持从 `hf://`、`ms://`、`https://` 和 `file:///` URI 拉取权重，提供 glob 文件过滤、SHA-256 校验、去重 blob 存储与可复现的 `model.lock.json` 锁定。
 - **显式引擎与外部 Driver 包管理**：通过 `mc engine`、`mc driver`、`mc package` 安装、查看和删除包。`load` 和推理请求不会隐式联网下载包或模型权重；当已保存的 `model.lock.json` 引用某个包时，拒绝删除该包。
-- **进程组监督与配置模板**：将引擎与 driver 作为进程组统一监督，在卸载、崩溃或服务关闭时一并清理；运行时渲染严格的 MiniJinja 配置模板并通过 `{config}` 占位符传给命令。
+- **进程组监督、启动环境变量与配置模板**：将引擎与 driver 作为进程组统一监督，在卸载、崩溃或服务关闭时一并清理；支持通过 `[exec.env]`（引擎）与 `[env]`（driver）配置启动环境变量及占位符替换；运行时渲染严格的 MiniJinja 配置模板并通过 `{config}` 占位符传给命令。
 - **闲置卸载与并发限制**：
   - 引擎可选配置 `[lifecycle] idle_timeout_secs`（正整数秒；默认禁用），自动卸载闲置模型且不中断在途请求、SSE 流式响应或活跃生成作业；下一次推理请求到来时自动重新加载。
   - 引擎可选配置 `[lifecycle] max_in_flight`，按模型限制所有任务共享的总并发推理请求数，达到上限时返回 HTTP `429 Too Many Requests`。
@@ -183,7 +183,7 @@ job_retention_secs = 86400
 - **引擎与 Driver**：`GET /api/v1/engines`、`GET /api/v1/engines/{name}`、`POST /api/v1/engines/{name}/install`、`GET /api/v1/drivers`、`GET /api/v1/drivers/{name}`、`POST /api/v1/drivers/{name}/install`
 - **已安装包**：`GET /api/v1/packages`、`DELETE /api/v1/packages/{kind}/{name}/{version}`
 - **模型与进程**：`GET/POST /api/v1/models`、`GET/DELETE /api/v1/models/{name}`、`POST /api/v1/models/pull`（`?dry_run=true` 或 NDJSON 流）、`POST /api/v1/models/{name}/load`、`POST /api/v1/models/{name}/unload`、`GET /api/v1/ps`
-- **推理接口**：`POST /v1/chat/completions`、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/audio/speech`、`POST /v1/audio/transcriptions`、`POST /v1/images/generations`（OpenAI 兼容同步透传）、`POST /v1/decisions`（别名 `POST /v1/systemone`）
+- **推理接口**：`GET /v1/models`、`GET /v1/models/{model}`、`POST /v1/chat/completions`、`POST /v1/embeddings`、`POST /v1/rerank`、`POST /v1/audio/speech`、`POST /v1/audio/transcriptions`、`POST /v1/images/generations`（OpenAI 兼容同步透传）、`POST /v1/decisions`（别名 `POST /v1/systemone`）
 - **异步生成与作业**：`POST /v1/comfyui/images/generations`、`POST /v1/comfyui/videos/generations`、`POST /v1/sdcpp/images/generations`、`POST /v1/sdcpp/videos/generations`、`GET /v1/jobs`、`GET /v1/jobs/{id}`、`GET /v1/jobs/{id}/events`（SSE）、`POST /v1/jobs/{id}/cancel`、`GET /v1/jobs/{id}/files/{index}`、`POST /api/v1/prune`
 
 请求/响应体、流式事件格式、上游协议约定与错误状态码详见 [docs/api.md](docs/api.md)。

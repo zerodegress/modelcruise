@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Added
+
+- **OpenAI-compatible model listing**: Added `GET /v1/models` and `GET /v1/models/{model}` returning OpenAI-style model list and model object payloads for installed models with a valid `model.lock.json` (`id`, `object`, `created`, `owned_by`).
+- **Startup environment variables for engines and drivers**: Added optional `[exec.env]` on `engine.toml` and `[env]` on driver `package.toml` manifests (disallowed on engine packages), persisted in driver `install.json` and exposed on `InstalledPackage` (omitted when empty). Environment variable keys must match `^[A-Za-z_][A-Za-z0-9_]*$`, values disallow NUL bytes and support `{...}` placeholders, and rendered variables overlay the server environment when spawning engine and driver processes.
+
 ### Changed
 
 - **Speech synthesis extension fields**: `POST /v1/audio/speech` accepts large JSON payloads without the default request-body limit and forwards upstream-specific extension fields unchanged, including vendor voice-cloning/voice-design fields and saved custom-voice objects such as `{"id": "voice_example"}`. Voice cloning and voice design still depend on the upstream engine and model.

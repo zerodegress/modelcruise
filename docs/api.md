@@ -73,7 +73,7 @@ All JSON management request bodies reject unknown fields.
 | `GET /api/v1/packages` | — | `200` `{"packages": [InstalledPackage]}` |
 | `DELETE /api/v1/packages/{kind}/{name}/{version}` | `kind` is `engine` or `driver` | `200` `{"removed": "<kind>/<name>/<version>"}` (`409` if referenced by a model lock) |
 
-`InstalledPackage` fields: `kind`, `name`, `version`, `variant`, `provides`, `protocol`, `wraps`, `entrypoint`, `args`, `lifecycle`, `template_target`, `digest`.
+`InstalledPackage` fields: `kind`, `name`, `version`, `variant`, `provides`, `protocol`, `wraps`, `entrypoint`, `args`, `env` (omitted when empty), `lifecycle`, `template_target`, `digest`.
 
 ### Models and Running Processes
 
@@ -104,7 +104,16 @@ Errors before downloading begins (validation, missing installed engine/driver, t
 
 ## Inference API (`/v1`)
 
-All inference routes except `POST /v1/audio/transcriptions` require a JSON object body containing a non-empty string `"model"` field. `POST /v1/audio/transcriptions` requires a `multipart/form-data` body with a non-empty `model` form field and forwards the original multipart payload and `Content-Type` unchanged. The default Axum request-body limit is disabled for `POST /v1/audio/transcriptions` and `POST /v1/audio/speech`; upstream limits still apply.
+### OpenAI-Compatible Model Listing
+
+| Method & Path | Response |
+| --- | --- |
+| `GET /v1/models` | `200` `{"object": "list", "data": [{"id": "<model>", "object": "model", "created": 1730000000, "owned_by": "modelcruise"}]}` (installed models with a valid lock, sorted by `id`) |
+| `GET /v1/models/{model}` | `200` `{"id": "<model>", "object": "model", "created": 1730000000, "owned_by": "modelcruise"}`, or `404` when the identifier is invalid or the model is not installed |
+
+`created` is the Unix timestamp (seconds) of the model's `model.lock.json` modification time (falling back to `0`).
+
+All `POST` inference routes except `POST /v1/audio/transcriptions` require a JSON object body containing a non-empty string `"model"` field. `POST /v1/audio/transcriptions` requires a `multipart/form-data` body with a non-empty `model` form field and forwards the original multipart payload and `Content-Type` unchanged. The default Axum request-body limit is disabled for `POST /v1/audio/transcriptions` and `POST /v1/audio/speech`; upstream limits still apply.
 
 If the target model is installed but not currently loaded, the server loads it automatically before forwarding (without implicitly downloading packages or weights). Upstream HTTP status codes and `Content-Type` headers (including `text/event-stream` for SSE, audio response types, and OpenAI image responses) are forwarded directly for `openai-http` and `systemone-http` routes; ComfyUI and sd.cpp generation routes return the job responses documented below.
 

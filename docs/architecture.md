@@ -42,7 +42,7 @@ modelcruise-runtime   │
 | `modelcruise-core` | — | Pure domain schemas (`model`, `engine`, `package`, `registry`, `sources_config`, `lock`), strict TOML validation (`parse_toml`, `Validate`), version schemes (`semver`, `llama-build`), and engine/driver package resolution. No filesystem, network, or async I/O. |
 | `modelcruise-store` | — | `$MC_HOME` directory initialization (`Store`), atomic file writes (`write_atomic`), and SHA-256 content-addressed blob storage (`BlobStore`). |
 | `modelcruise-sources` | `core`, `store` | Offline registry loading and linting, Git source cloning/updating, model weight resolution/downloading (`hf://`, `ms://`, `https://`, `file:///`), and package archive extraction/installation (`zip`, `tar`, `tar.gz`, `tar.zst`). |
-| `modelcruise-engines` | `core` | Command/argument assembly, `{...}` placeholder substitution, typed parameter validation, and strict MiniJinja config template rendering. |
+| `modelcruise-engines` | `core` | Command/argument/environment assembly, `{...}` placeholder substitution, typed parameter validation, and strict MiniJinja config template rendering. |
 | `modelcruise-runtime` | `core`, `engines` | Supervised engine and driver process groups (`nix`), readiness probing, `max_in_flight` concurrency limiting, `idle_timeout_secs` unloading, loopback HTTP inference proxying (JSON and raw multipart), OpenAI-compatible image passthrough, and ComfyUI / sd.cpp job adapters. |
 | `modelcruise-app` | `core`, `store`, `sources`, `runtime` | Application `Service` coordinating catalog merging, package management, model pull/create/delete, task/protocol validation, runtime lifecycle calls, protocol-aware generation jobs and background workers, and artifact retention cleanup. |
 | `modelcruise-api` | `app` | Thin `axum` HTTP server mapping `/healthz`, `/api/v1/*`, and `/v1/*` routes to `modelcruise-app::Service`, handling NDJSON/SSE streaming, artifact downloads, and `AppError`-to-HTTP status translation. |
@@ -103,8 +103,8 @@ First match wins for duplicate model names, engine names, and `(package_name, pa
 1. Verify `model.toml`, `model.lock.json`, task/protocol compatibility, referenced blobs, and installed engine/driver package digests.
 2. Allocate loopback (`127.0.0.1`) port(s). When a driver is present, the engine and driver receive distinct ports; inference traffic targets the driver port, which wraps the engine port.
 3. Render optional MiniJinja config templates into `$MC_HOME/run/<model>/engine/<target>` and `$MC_HOME/run/<model>/driver/<target>`.
-4. Spawn the engine in its own process group with stdout/stderr redirected to `$MC_HOME/logs/<model>.log`, then wait for readiness (`lifecycle.ready_path` HTTP 2xx if configured, or TCP connect on the port; default timeout `60s`).
-5. If a driver is required, spawn the driver in its own process group (`$MC_HOME/logs/<model>.driver.log`) and wait for readiness while monitoring that the engine remains alive.
+4. Spawn the engine in its own process group with rendered `[exec.env]` overlaid onto the server environment and stdout/stderr redirected to `$MC_HOME/logs/<model>.log`, then wait for readiness (`lifecycle.ready_path` HTTP 2xx if configured, or TCP connect on the port; default timeout `60s`).
+5. If a driver is required, spawn the driver in its own process group with rendered driver `[env]` overlaid onto the server environment (`$MC_HOME/logs/<model>.driver.log`) and wait for readiness while monitoring that the engine remains alive.
 6. On unload, crash detection, startup failure, or server shutdown, send `SIGTERM` to the process group via `killpg` and escalate to `SIGKILL` after `shutdown_grace_secs` (default `10s`). Driver and engine process groups are always cleaned up together so no orphan processes remain.
 7. On `SIGINT` or `SIGTERM` to `mc serve`, `Service::shutdown` cancels active generation jobs, terminates all loaded engine and driver process groups, and aborts background job workers.
 
