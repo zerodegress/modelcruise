@@ -2367,3 +2367,51 @@ async fn engine_package_template_is_defensively_rejected() {
     assert!(matches!(error, PackagesError::Source { .. }));
     assert!(!packages.exists());
 }
+
+#[tokio::test]
+async fn driver_package_persists_env_and_reinstalls_on_change() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let archive = tar_gz(&[("bin/driver", b"driver".as_slice(), 0o755)]);
+    let sha = sha256_hex(&archive);
+    let relative = "artifacts/driver.tar.gz";
+    write_file(&registry.join(relative), &archive);
+    let text = format!(
+        "schema = 1\nkind = \"driver\"\nname = \"env-driver\"\nversion = \"1.0.0\"\nprotocol = \"openai-http\"\nentrypoint = \"bin/driver\"\nwraps = [{{ engine = \"example\", version = \">=1.0.0\" }}]\n\n[env]\nDRIVER_TOKEN = \"alpha\"\nUPSTREAM = \"http://{{engine.host}}:{{engine.port}}\"\n\n[source]\nkind = \"local\"\npath = \"{relative}\"\nsha256 = \"{sha}\"\n"
+    );
+    let mut package_manifest = manifest(&text);
+    let first = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!first.already_installed);
+    assert_eq!(first.package.env["DRIVER_TOKEN"], "alpha");
+    assert_eq!(
+        first.package.env["UPSTREAM"],
+        "http://{engine.host}:{engine.port}"
+    );
+    let serialized = serde_json::to_value(&first.package).unwrap();
+    assert_eq!(serialized["env"]["DRIVER_TOKEN"], "alpha");
+
+    let second = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(second.already_installed);
+
+    package_manifest
+        .env
+        .insert("DRIVER_TOKEN".to_string(), "beta".to_string());
+    let updated = install_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!updated.already_installed);
+    assert_eq!(updated.package.env["DRIVER_TOKEN"], "beta");
+
+    let install_json = packages.join("driver/env-driver/1.0.0/install.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&install_json).unwrap()).unwrap();
+    record["env"] = serde_json::json!({"BAD-NAME": "oops"});
+    write_file(&install_json, &serde_json::to_vec(&record).unwrap());
+    let error = list_installed(&packages).unwrap_err();
+    assert!(matches!(error, PackagesError::InvalidInstalled { .. }));
+}

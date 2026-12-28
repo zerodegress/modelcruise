@@ -74,6 +74,7 @@ pub(crate) fn driver_package_matches(
         && installed.wraps == manifest.wraps
         && installed.entrypoint == manifest.entrypoint
         && installed.args == manifest.args
+        && installed.env == manifest.env
         && installed.lifecycle == manifest.lifecycle
         && installed.template_target
             == manifest

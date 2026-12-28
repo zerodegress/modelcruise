@@ -11,6 +11,7 @@ use toml::Value;
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
 }
 
 pub struct CommandInput<'a> {
@@ -27,6 +28,7 @@ pub struct CommandInput<'a> {
 pub struct DriverCommandInput<'a> {
     pub entrypoint: &'a Path,
     pub args: &'a [String],
+    pub env: &'a BTreeMap<String, String>,
     pub engine_host: &'a str,
     pub engine_port: u16,
     pub host: &'a str,
@@ -324,7 +326,11 @@ pub fn build_command(input: &CommandInput<'_>) -> Result<CommandSpec, EngineErro
         };
         apply_param(&input.engine.name, name, spec, value, &mut args)?;
     }
-    Ok(CommandSpec { program, args })
+    let mut env = BTreeMap::new();
+    for (key, value) in &input.engine.exec.env {
+        env.insert(key.clone(), render(value, &values)?);
+    }
+    Ok(CommandSpec { program, args, env })
 }
 
 pub fn build_driver_command(input: &DriverCommandInput<'_>) -> Result<CommandSpec, EngineError> {
@@ -333,9 +339,14 @@ pub fn build_driver_command(input: &DriverCommandInput<'_>) -> Result<CommandSpe
     for item in input.args {
         args.push(render(item, &values)?);
     }
+    let mut env = BTreeMap::new();
+    for (key, value) in input.env {
+        env.insert(key.clone(), render(value, &values)?);
+    }
     Ok(CommandSpec {
         program: input.entrypoint.display().to_string(),
         args,
+        env,
     })
 }
 

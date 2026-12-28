@@ -60,6 +60,7 @@ fn fixture_engine(
         exec: ExecConfig {
             command: command.iter().map(|item| item.to_string()).collect(),
             args: Vec::new(),
+            env: BTreeMap::new(),
         },
         params: BTreeMap::new(),
         lifecycle: LifecycleConfig {
@@ -114,6 +115,7 @@ fn driver_load_request(args: Vec<String>) -> DriverLoadRequest {
         name: "example-driver".to_string(),
         entrypoint: PathBuf::from("/bin/sh"),
         args,
+        env: BTreeMap::new(),
         ready_path: Some("/health".to_string()),
         ready_timeout_secs: Some(5),
         shutdown_grace_secs: Some(1),
@@ -2921,4 +2923,66 @@ async fn sdcpp_job_reports_upstream_failures_and_gates_protocols() {
     assert!(process_gone(sdcpp_info.pid));
     assert!(process_gone(comfy_info.pid));
     assert!(process_gone(openai_info.pid));
+}
+
+#[tokio::test]
+async fn engine_and_driver_receive_rendered_startup_env() {
+    let temp = tempdir().unwrap();
+    let engine_server = MockServer::start().await;
+    let driver_server = MockServer::start().await;
+    mount_health(&engine_server).await;
+    mount_health(&driver_server).await;
+    let engine_port = engine_server.address().port();
+    let driver_port = driver_server.address().port();
+    let engine_out = temp.path().join("engine.env");
+    let driver_out = temp.path().join("driver.env");
+    let engine_script = format!(
+        "printf 'ENGINE_VAL=%s\\nMODEL=%s\\nPORT=%s\\nPATH_SET=%s\\n' \"$ENGINE_VAL\" \"$MODEL_NAME\" \"$ENGINE_PORT\" \"$([ -n \"$PATH\" ] && echo yes || echo no)\" > '{}'\n{}",
+        engine_out.display(),
+        SLEEP_SCRIPT
+    );
+    let driver_script = format!(
+        "printf 'DRIVER_VAL=%s\\nUPSTREAM=%s\\nPATH_SET=%s\\n' \"$DRIVER_VAL\" \"$UPSTREAM_ADDR\" \"$([ -n \"$PATH\" ] && echo yes || echo no)\" > '{}'\n{}",
+        driver_out.display(),
+        SLEEP_SCRIPT
+    );
+    let mut engine = fixture_engine(&["/bin/sh", "-c", &engine_script], Some("/health"), 5, 1);
+    engine
+        .exec
+        .env
+        .insert("ENGINE_VAL".to_string(), "enabled".to_string());
+    engine
+        .exec
+        .env
+        .insert("MODEL_NAME".to_string(), "{model.name}".to_string());
+    engine
+        .exec
+        .env
+        .insert("ENGINE_PORT".to_string(), "{port}".to_string());
+    let mut driver = driver_load_request(vec!["-c".to_string(), driver_script]);
+    driver
+        .env
+        .insert("DRIVER_VAL".to_string(), "wrapped".to_string());
+    driver.env.insert(
+        "UPSTREAM_ADDR".to_string(),
+        "{engine.host}:{engine.port}".to_string(),
+    );
+
+    let mut request = load_request("env-model", engine, Some(driver_port), &temp);
+    request.engine_port = Some(engine_port);
+    request.driver = Some(driver);
+    let runtime = Runtime::new().unwrap();
+    let info = runtime.load(request).await.unwrap();
+    let engine_recorded = wait_for_file(&engine_out, |content| !content.is_empty()).await;
+    let driver_recorded = wait_for_file(&driver_out, |content| !content.is_empty()).await;
+    assert_eq!(
+        engine_recorded,
+        format!("ENGINE_VAL=enabled\nMODEL=env-model\nPORT={engine_port}\nPATH_SET=yes\n")
+    );
+    assert_eq!(
+        driver_recorded,
+        format!("DRIVER_VAL=wrapped\nUPSTREAM=127.0.0.1:{engine_port}\nPATH_SET=yes\n")
+    );
+    runtime.unload("env-model").await.unwrap();
+    assert!(process_gone(info.pid));
 }

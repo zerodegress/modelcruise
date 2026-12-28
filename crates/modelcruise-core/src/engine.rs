@@ -7,6 +7,7 @@ use toml::Value;
 use crate::config::Validate;
 use crate::config::ValidationIssue;
 use crate::config::is_identifier;
+use crate::config::push_env;
 use crate::config::push_identifier;
 use crate::config::push_nested;
 use crate::config::push_non_blank;
@@ -104,6 +105,8 @@ pub struct ExecConfig {
     pub command: Vec<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl Validate for ExecConfig {
@@ -120,6 +123,7 @@ impl Validate for ExecConfig {
             let path = format!("args[{index}]");
             push_non_blank(&path, item, &mut issues);
         }
+        push_env("env", &self.env, &mut issues);
         issues
     }
 }

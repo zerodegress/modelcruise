@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Validate;
 use crate::config::ValidationIssue;
+use crate::config::push_env;
 use crate::config::push_identifier;
 use crate::config::push_nested;
 use crate::config::push_non_blank;
@@ -249,6 +250,8 @@ pub struct PackageManifest {
     pub wraps: Vec<Wrap>,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub lifecycle: DriverLifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +300,10 @@ impl Validate for PackageManifest {
                     let message = "is not allowed for engine packages";
                     issues.push(ValidationIssue::new("args", message));
                 }
+                if !self.env.is_empty() {
+                    let message = "is not allowed for engine packages";
+                    issues.push(ValidationIssue::new("env", message));
+                }
                 if self.lifecycle != DriverLifecycle::default() {
                     let message = "is not allowed for engine packages";
                     issues.push(ValidationIssue::new("lifecycle", message));
@@ -324,6 +331,7 @@ impl Validate for PackageManifest {
                 }
             }
             PackageKind::Driver => {
+                push_env("env", &self.env, &mut issues);
                 push_nested(&mut issues, "lifecycle", self.lifecycle.validate());
                 if self.protocol.is_none() {
                     let message = "is required for driver packages";

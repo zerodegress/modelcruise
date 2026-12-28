@@ -74,6 +74,7 @@ pub struct DriverLoadRequest {
     pub name: String,
     pub entrypoint: PathBuf,
     pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub ready_path: Option<String>,
     pub ready_timeout_secs: Option<u64>,
     pub shutdown_grace_secs: Option<u64>,
@@ -767,6 +768,7 @@ impl Runtime {
                 build_driver_command(&DriverCommandInput {
                     entrypoint: &driver_request.entrypoint,
                     args: &driver_request.args,
+                    env: &driver_request.env,
                     engine_host: HOST,
                     engine_port,
                     host: HOST,
@@ -1507,6 +1509,7 @@ async fn spawn_process(
     let mut builder = tokio::process::Command::new(&command.program);
     builder
         .args(&command.args)
+        .envs(&command.env)
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr)

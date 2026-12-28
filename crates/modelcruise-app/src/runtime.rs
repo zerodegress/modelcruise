@@ -506,6 +506,7 @@ impl Service {
                 name: locked_driver.name.clone(),
                 entrypoint,
                 args: driver_package.args.clone(),
+                env: driver_package.env.clone(),
                 ready_path: driver_package.lifecycle.ready_path.clone(),
                 ready_timeout_secs: driver_package.lifecycle.ready_timeout_secs,
                 shutdown_grace_secs: driver_package.lifecycle.shutdown_grace_secs,

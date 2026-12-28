@@ -581,14 +581,32 @@ fn package_manifest_serialization_handles_new_fields() {
     let plain = parse_toml::<PackageManifest>(VALID_DRIVER_PACKAGE).unwrap();
     let value = serde_json::to_value(&plain).unwrap();
     assert!(value.get("template").is_none());
+    assert!(value.get("env").is_none());
     assert_eq!(value["args"], serde_json::json!([]));
     assert_eq!(value["lifecycle"]["ready_path"], serde_json::Value::Null);
 
-    let fields = "args = [\"--config\"]\n\n[lifecycle]\nready_path = \"/health\"\n\n[template]\nfile = \"templates/driver.j2\"\ntarget = \"driver.toml\"\n";
+    let fields = "args = [\"--config\"]\n\n[env]\nLOG_LEVEL = \"info\"\nEMPTY_FLAG = \"\"\n\n[lifecycle]\nready_path = \"/health\"\n\n[template]\nfile = \"templates/driver.j2\"\ntarget = \"driver.toml\"\n";
     let package = driver_package(fields).unwrap();
     let value = serde_json::to_value(&package).unwrap();
     assert_eq!(value["template"]["file"], "templates/driver.j2");
     assert_eq!(value["template"]["target"], "driver.toml");
     assert_eq!(value["lifecycle"]["ready_path"], "/health");
     assert_eq!(value["args"], serde_json::json!(["--config"]));
+    assert_eq!(value["env"]["LOG_LEVEL"], "info");
+    assert_eq!(value["env"]["EMPTY_FLAG"], "");
+}
+
+#[test]
+fn driver_env_and_engine_env_restriction_are_validated() {
+    let issues = expect_issues(driver_package(
+        "\n[env]\n\"1BAD\" = \"x\"\n\"BAD-KEY\" = \"y\"\nOK = \"a\\u0000b\"\n",
+    ));
+    assert_eq!(issues.len(), 3);
+    assert_issue(&issues, "env.1BAD", "environment variable name");
+    assert_issue(&issues, "env.BAD-KEY", "environment variable name");
+    assert_issue(&issues, "env.OK", "NUL");
+
+    let issues = expect_issues(engine_package("\n[env]\nFOO = \"bar\"\n"));
+    assert_eq!(issues.len(), 1);
+    assert_issue(&issues, "env", "not allowed for engine packages");
 }

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
@@ -26,6 +26,8 @@ pub struct InstalledPackage {
     pub wraps: Vec<Wrap>,
     pub entrypoint: Option<String>,
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     pub lifecycle: DriverLifecycle,
     pub template_target: Option<String>,
     pub digest: String,
@@ -170,6 +172,8 @@ struct InstallRecord {
     entrypoint: Option<String>,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<String, String>,
     #[serde(default)]
     lifecycle: DriverLifecycle,
     #[serde(default)]
@@ -290,6 +294,7 @@ pub async fn install_package(
             && installed.wraps == package.wraps
             && installed.entrypoint == package.entrypoint
             && installed.args == package.args
+            && installed.env == package.env
             && installed.lifecycle == package.lifecycle
             && installed.template_target == template_target
             && template_matches
@@ -401,6 +406,7 @@ pub async fn install_package(
         wraps: package.wraps.clone(),
         entrypoint: package.entrypoint.clone(),
         args: package.args.clone(),
+        env: package.env.clone(),
         lifecycle: package.lifecycle.clone(),
         template_target: template_target.clone(),
         digest: digest.clone(),
@@ -436,6 +442,7 @@ pub async fn install_package(
         wraps: package.wraps.clone(),
         entrypoint: package.entrypoint.clone(),
         args: package.args.clone(),
+        env: package.env.clone(),
         lifecycle: package.lifecycle.clone(),
         template_target,
         digest,
@@ -638,6 +645,16 @@ fn load_installed_at(
     if record.args.iter().any(|arg| arg.trim().is_empty()) {
         return Err(invalid("args entries must not be blank".to_string()));
     }
+    for (key, value) in &record.env {
+        if !is_valid_env_name(key) {
+            return Err(invalid(format!("invalid env variable name `{key}`")));
+        }
+        if value.contains('\0') {
+            return Err(invalid(format!(
+                "env variable `{key}` must not contain NUL characters"
+            )));
+        }
+    }
     if record
         .lifecycle
         .ready_path
@@ -684,6 +701,7 @@ fn load_installed_at(
         wraps: record.wraps,
         entrypoint: record.entrypoint,
         args: record.args,
+        env: record.env,
         lifecycle: record.lifecycle,
         template_target: record.template_target,
         digest: record.digest,
@@ -696,6 +714,17 @@ fn is_valid_digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|digest| {
         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
+}
+
+fn is_valid_env_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn is_safe_component(name: &str) -> bool {

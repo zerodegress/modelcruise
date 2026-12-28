@@ -108,6 +108,7 @@ fn valid_engine_fixture_parses() {
     assert_eq!(engine.exec.command[0], "{engine.bin}");
     assert_eq!(engine.exec.command[6], "{port}");
     assert!(engine.exec.args.is_empty());
+    assert!(engine.exec.env.is_empty());
     assert_eq!(engine.params.len(), 2);
     let ctx = &engine.params["ctx_size"];
     assert_eq!(ctx.r#type, ParamType::Integer);
@@ -140,6 +141,7 @@ fn minimal_engine_uses_defaults() {
     assert_eq!(engine.exec.command.len(), 1);
     assert_eq!(engine.exec.command[0], "example-bin");
     assert!(engine.exec.args.is_empty());
+    assert!(engine.exec.env.is_empty());
     assert!(engine.params.is_empty());
     assert_eq!(engine.lifecycle.ready_path, None);
     assert_eq!(engine.lifecycle.ready_timeout_secs, None);
@@ -278,6 +280,32 @@ fn exec_config_is_validated() {
     assert_issue(&issues, "exec.args[1]", "blank");
     let engine = engine_with_tables("").unwrap();
     assert!(engine.exec.args.is_empty());
+    assert!(engine.exec.env.is_empty());
+}
+
+#[test]
+fn exec_env_parses_validates_and_omits_empty() {
+    let tables =
+        "\n[exec.env]\nCUDA_VISIBLE_DEVICES = \"0\"\nEMPTY_VALUE = \"\"\n_PREFIX_2 = \"ok\"\n";
+    let engine = engine_with_tables(tables).unwrap();
+    assert_eq!(engine.exec.env["CUDA_VISIBLE_DEVICES"], "0");
+    assert_eq!(engine.exec.env["EMPTY_VALUE"], "");
+    assert_eq!(engine.exec.env["_PREFIX_2"], "ok");
+    let encoded = serde_json::to_value(&engine.exec).unwrap();
+    assert_eq!(encoded["env"]["CUDA_VISIBLE_DEVICES"], "0");
+
+    let empty = engine_with_tables("").unwrap();
+    let encoded = serde_json::to_value(&empty.exec).unwrap();
+    assert!(encoded.get("env").is_none());
+
+    let issues = expect_issues(engine_with_tables(
+        "\n[exec.env]\n\"1BAD\" = \"x\"\n\"BAD-KEY\" = \"y\"\n\"A=B\" = \"z\"\nGOOD = \"a\\u0000b\"\n",
+    ));
+    assert_eq!(issues.len(), 4);
+    assert_issue(&issues, "exec.env.1BAD", "environment variable name");
+    assert_issue(&issues, "exec.env.BAD-KEY", "environment variable name");
+    assert_issue(&issues, "exec.env.A=B", "environment variable name");
+    assert_issue(&issues, "exec.env.GOOD", "NUL");
 }
 
 #[test]

@@ -54,6 +54,7 @@ fn fixture_engine(
         exec: ExecConfig {
             command: strings(command),
             args: strings(args),
+            env: BTreeMap::new(),
         },
         params: params
             .into_iter()
@@ -96,12 +97,23 @@ fn run_driver_command(
     args: &[&str],
     config_path: Option<&Path>,
 ) -> Result<CommandSpec, EngineError> {
+    let env = BTreeMap::new();
+    run_driver_command_with_env(entrypoint, args, &env, config_path)
+}
+
+fn run_driver_command_with_env(
+    entrypoint: &str,
+    args: &[&str],
+    env: &BTreeMap<String, String>,
+    config_path: Option<&Path>,
+) -> Result<CommandSpec, EngineError> {
     let entrypoint_path = PathBuf::from(entrypoint);
     let args: Vec<String> = args.iter().map(|item| item.to_string()).collect();
     let model_primary = PathBuf::from("/srv/models/example/model.gguf");
     build_driver_command(&DriverCommandInput {
         entrypoint: &entrypoint_path,
         args: &args,
+        env,
         engine_host: "127.0.0.1",
         engine_port: 9000,
         host: "127.0.0.1",
@@ -1049,5 +1061,73 @@ fn template_includes_have_no_loader() {
         error
             .to_string()
             .starts_with("failed to render config template: ")
+    );
+}
+
+#[test]
+fn command_and_driver_render_env_placeholders() {
+    let mut engine = fixture_engine(&["{engine.bin}"], &[], Vec::new());
+    engine.exec.env.insert(
+        "MODEL_URL".to_string(),
+        "http://{host}:{port}/{model.name}".to_string(),
+    );
+    engine
+        .exec
+        .env
+        .insert("MODEL_PATH".to_string(), "{model.primary}".to_string());
+    engine
+        .exec
+        .env
+        .insert("CONFIG_PATH".to_string(), "{config}".to_string());
+    engine.exec.env.insert("EMPTY".to_string(), String::new());
+    let config_path = PathBuf::from("/run/example/engine/config.yaml");
+    let command =
+        run_command_with_config_path(&engine, &BTreeMap::new(), Some(&config_path)).unwrap();
+    assert_eq!(
+        command.env["MODEL_URL"],
+        "http://127.0.0.1:8080/example-model"
+    );
+    assert_eq!(command.env["MODEL_PATH"], "/srv/models/example/model.gguf");
+    assert_eq!(
+        command.env["CONFIG_PATH"],
+        "/run/example/engine/config.yaml"
+    );
+    assert_eq!(command.env["EMPTY"], "");
+
+    engine
+        .exec
+        .env
+        .insert("BAD".to_string(), "{unknown.env}".to_string());
+    assert_eq!(
+        unknown_placeholder(run_command_with_config_path(
+            &engine,
+            &BTreeMap::new(),
+            Some(&config_path)
+        )),
+        "{unknown.env}"
+    );
+
+    let mut driver_env = BTreeMap::new();
+    driver_env.insert(
+        "UPSTREAM".to_string(),
+        "http://{engine.host}:{engine.port}".to_string(),
+    );
+    driver_env.insert("LISTEN".to_string(), "{host}:{port}".to_string());
+    driver_env.insert("CONFIG".to_string(), "{config}".to_string());
+    let driver =
+        run_driver_command_with_env("/opt/driver", &[], &driver_env, Some(&config_path)).unwrap();
+    assert_eq!(driver.env["UPSTREAM"], "http://127.0.0.1:9000");
+    assert_eq!(driver.env["LISTEN"], "127.0.0.1:8080");
+    assert_eq!(driver.env["CONFIG"], "/run/example/engine/config.yaml");
+
+    driver_env.insert("BAD".to_string(), "{bogus}".to_string());
+    assert_eq!(
+        unknown_placeholder(run_driver_command_with_env(
+            "/opt/driver",
+            &[],
+            &driver_env,
+            Some(&config_path)
+        )),
+        "{bogus}"
     );
 }

@@ -96,6 +96,39 @@ pub(crate) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+pub(crate) fn is_env_var_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+pub(crate) fn push_env(
+    prefix: &str,
+    env: &std::collections::BTreeMap<String, String>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    for (key, value) in env {
+        let path = format!("{prefix}.{key}");
+        if !is_env_var_name(key) {
+            issues.push(ValidationIssue::new(
+                path.clone(),
+                "must be a valid environment variable name",
+            ));
+        }
+        if value.contains('\0') {
+            issues.push(ValidationIssue::new(
+                path,
+                "must not contain NUL characters",
+            ));
+        }
+    }
+}
+
 pub(crate) fn push_identifier(path: &str, value: &str, issues: &mut Vec<ValidationIssue>) {
     if !is_identifier(value) {
         issues.push(ValidationIssue::new(path, "must be a valid identifier"));
