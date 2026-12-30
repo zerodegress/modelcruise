@@ -25,6 +25,7 @@ use modelcruise_engines::TemplateSource;
 use modelcruise_engines::build_command;
 use modelcruise_engines::build_driver_command;
 use modelcruise_engines::render_template;
+use nix::errno::Errno;
 use nix::sys::signal::Signal;
 use nix::sys::signal::killpg;
 use nix::unistd::Pid;
@@ -51,6 +52,9 @@ const COMFYUI_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const COMFYUI_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const COMFYUI_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const SDCPP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const PROCESS_GROUP_KILL_WAIT: Duration = Duration::from_secs(2);
+const REDIRECT_NOT_ALLOWED: &str = "redirect from loopback engine is not allowed";
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -271,6 +275,9 @@ impl ComfyuiJob {
         })
         .await
         .map_err(|_| upstream_error(&self.model, "request to ComfyUI /history timed out"))??;
+        if status.is_redirection() {
+            return Err(redirect_not_allowed(&self.model));
+        }
         if !status.is_success() {
             return Err(upstream_error(
                 &self.model,
@@ -378,6 +385,9 @@ impl ComfyuiJob {
         })
         .await
         .map_err(|_| upstream_error(&self.model, "request to ComfyUI /view timed out"))??;
+        if status.is_redirection() {
+            return Err(redirect_not_allowed(&self.model));
+        }
         if !status.is_success() {
             return Err(upstream_error(
                 &self.model,
@@ -404,7 +414,7 @@ impl ComfyuiJob {
             .await
             .map_err(|_| "timed out".to_string())?
             .map_err(|error| error.to_string())
-            .map(|_| ())
+            .map(|response| reject_redirect_status(response.status()))
         };
         let interrupt = async {
             timeout(
@@ -417,7 +427,7 @@ impl ComfyuiJob {
             .await
             .map_err(|_| "timed out".to_string())?
             .map_err(|error| error.to_string())
-            .map(|_| ())
+            .map(|response| reject_redirect_status(response.status()))
         };
         let (delete_result, interrupt_result) = tokio::join!(delete, interrupt);
         match (delete_result, interrupt_result) {
@@ -425,6 +435,9 @@ impl ComfyuiJob {
                 &self.model,
                 format!("failed to cancel upstream ComfyUI job: {left}; {right}"),
             )),
+            (Err(message), _) | (_, Err(message)) if message == REDIRECT_NOT_ALLOWED => {
+                Err(redirect_not_allowed(&self.model))
+            }
             _ => Ok(()),
         }
     }
@@ -484,6 +497,9 @@ impl SdcppJob {
         })
         .await
         .map_err(|_| upstream_error(&self.model, "request to sd.cpp job endpoint timed out"))??;
+        if status.is_redirection() {
+            return Err(redirect_not_allowed(&self.model));
+        }
         if !status.is_success() {
             return Err(upstream_error(
                 &self.model,
@@ -544,7 +560,9 @@ impl SdcppJob {
         .map_err(|_| {
             upstream_error(&self.model, "request to sd.cpp cancel endpoint timed out")
         })??;
-        if status.is_success() || matches!(status.as_u16(), 404 | 409 | 410) {
+        if status.is_redirection() {
+            Err(redirect_not_allowed(&self.model))
+        } else if status.is_success() || matches!(status.as_u16(), 404 | 409 | 410) {
             Ok(())
         } else {
             Err(upstream_error(
@@ -637,6 +655,7 @@ impl Runtime {
     pub fn new() -> Result<Self, RuntimeError> {
         let client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| RuntimeError::Io {
                 message: format!("failed to build HTTP client: {error}"),
@@ -1054,6 +1073,9 @@ impl Runtime {
         })
         .await
         .map_err(|_| upstream_error(model, "request to ComfyUI /prompt timed out"))??;
+        if status.is_redirection() {
+            return Err(redirect_not_allowed(model));
+        }
         if !status.is_success() {
             return Err(upstream_error(
                 model,
@@ -1127,6 +1149,9 @@ impl Runtime {
         })
         .await
         .map_err(|_| upstream_error(model, format!("request to sd.cpp {endpoint} timed out")))??;
+        if status.is_redirection() {
+            return Err(redirect_not_allowed(model));
+        }
         if !status.is_success() {
             return Err(upstream_error(
                 model,
@@ -1324,6 +1349,12 @@ impl Runtime {
                 model: model.to_string(),
                 message: error.to_string(),
             })?;
+        if response.status().is_redirection() {
+            return Err(RuntimeError::Upstream {
+                model: model.to_string(),
+                message: "engine response attempted a redirect; refusing to follow".to_string(),
+            });
+        }
         Ok(InferenceResponse {
             response,
             guard: InferenceGuard {
@@ -1557,7 +1588,15 @@ async fn wait_until_ready(
         }
         let limit = std::cmp::min(PROBE_TIMEOUT, remaining);
         let ready = match ready_path {
-            Some(path) => probe_http(client, &probe_url(port, path), limit).await,
+            Some(path) => match probe_url(port, path) {
+                Ok(url) => probe_http(client, &url, limit).await,
+                Err(message) => {
+                    return Err(RuntimeError::Command {
+                        model: model.to_string(),
+                        message,
+                    });
+                }
+            },
             None => probe_tcp(port, limit).await,
         };
         if ready {
@@ -1574,12 +1613,29 @@ async fn wait_until_ready(
     }
 }
 
-fn probe_url(port: u16, path: &str) -> String {
-    format!("http://{HOST}:{port}{path}")
+fn probe_url(port: u16, path: &str) -> Result<Url, String> {
+    let invalid = || format!("lifecycle.ready_path `{path}` must stay on loopback");
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return Err(invalid());
+    }
+    let url = Url::parse(&format!("http://{HOST}:{port}{path}")).map_err(|_| invalid())?;
+    if url.scheme() != "http"
+        || url.host_str() != Some(HOST)
+        || url.port_or_known_default() != Some(port)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(url)
 }
 
-async fn probe_http(client: &Client, url: &str, limit: Duration) -> bool {
-    match timeout(limit, client.get(url).send()).await {
+async fn probe_http(client: &Client, url: &Url, limit: Duration) -> bool {
+    match timeout(limit, client.get(url.clone()).send()).await {
         Ok(Ok(response)) => response.status().is_success(),
         _ => false,
     }
@@ -1598,18 +1654,54 @@ async fn terminate_process_group(child: &mut Child, pid: u32) {
     let _ = child.wait().await;
 }
 
+fn process_group_exists(group: Pid) -> bool {
+    !matches!(killpg(group, None::<Signal>), Err(Errno::ESRCH))
+}
+
 async fn stop_process(mut process: ManagedProcess) {
     let group = Pid::from_raw(process.pid as i32);
     let _ = killpg(group, Signal::SIGTERM);
     let grace = Duration::from_secs(process.shutdown_grace_secs);
-    let exited = matches!(timeout(grace, process.child.wait()).await, Ok(Ok(_)));
-    if !exited {
-        let _ = killpg(group, Signal::SIGKILL);
-        if process.child.wait().await.is_err() {
-            let _ = process.child.start_kill();
-            let _ = process.child.wait().await;
+    let deadline = Instant::now() + grace;
+    let mut leader_reaped = false;
+    loop {
+        if !leader_reaped && matches!(process.child.try_wait(), Ok(Some(_))) {
+            leader_reaped = true;
+        }
+        let group_exists = process_group_exists(group);
+        if (leader_reaped && !group_exists) || Instant::now() >= deadline {
+            if group_exists {
+                let _ = killpg(group, Signal::SIGKILL);
+            }
+            break;
+        }
+        sleep(PROCESS_POLL_INTERVAL).await;
+    }
+    if !leader_reaped {
+        match process.child.try_wait() {
+            Ok(Some(_)) => {}
+            _ => {
+                let _ = process.child.start_kill();
+                let _ = process.child.wait().await;
+            }
         }
     }
+    let deadline = Instant::now() + PROCESS_GROUP_KILL_WAIT;
+    while process_group_exists(group) && Instant::now() < deadline {
+        sleep(PROCESS_POLL_INTERVAL).await;
+    }
+}
+
+fn reject_redirect_status(status: reqwest::StatusCode) -> Result<(), String> {
+    if status.is_redirection() {
+        Err(REDIRECT_NOT_ALLOWED.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn redirect_not_allowed(model: &str) -> RuntimeError {
+    upstream_error(model, REDIRECT_NOT_ALLOWED)
 }
 
 async fn stop_entry(entry: LoadedEntry) {
@@ -1965,17 +2057,25 @@ fn inference_url(port: u16, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
 
     use modelcruise_core::engine::Protocol;
     use modelcruise_core::model::Task;
+    use nix::errno::Errno;
+    use nix::sys::signal::Signal;
+    use nix::sys::signal::kill;
+    use nix::sys::signal::killpg;
+    use nix::unistd::Pid;
+    use tempfile::tempdir;
     use tokio::time::Instant;
 
     use super::ActivityTracker;
     use super::InferenceGuard;
     use super::InferenceResponse;
     use super::InferenceTask;
+    use super::ManagedProcess;
     use super::RuntimeError;
     use super::effective_idle_timeout;
     use super::inference_url;
@@ -1983,13 +2083,129 @@ mod tests {
     use super::resolve_endpoint;
     use super::resolve_ports;
     use super::select_port;
+    use super::stop_process;
+
+    fn process_gone(pid: u32) -> bool {
+        matches!(
+            kill(Pid::from_raw(pid as i32), None::<Signal>),
+            Err(Errno::ESRCH)
+        )
+    }
+
+    fn group_gone(pid: u32) -> bool {
+        matches!(
+            killpg(Pid::from_raw(pid as i32), None::<Signal>),
+            Err(Errno::ESRCH)
+        )
+    }
+
+    async fn read_pid_file(path: &Path) -> u32 {
+        for _ in 0..250 {
+            if let Ok(text) = tokio::fs::read_to_string(path).await
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("pid file was not written: {}", path.display());
+    }
 
     #[test]
     fn probe_url_targets_loopback_engine_port() {
-        assert_eq!(probe_url(8080, "/health"), "http://127.0.0.1:8080/health");
         assert_eq!(
-            probe_url(9000, "/v1/health?verbose=1"),
+            probe_url(8080, "/health").unwrap().as_str(),
+            "http://127.0.0.1:8080/health"
+        );
+        assert_eq!(
+            probe_url(9000, "/v1/health?verbose=1").unwrap().as_str(),
             "http://127.0.0.1:9000/v1/health?verbose=1"
+        );
+    }
+
+    #[test]
+    fn probe_url_rejects_paths_that_escape_loopback() {
+        let invalid_paths = [
+            "@attacker.example/health",
+            "//attacker.example/health",
+            "health",
+            "/a\\b",
+            "/health\r\nHost: attacker.example",
+        ];
+        for path in invalid_paths {
+            let error = probe_url(8080, path).unwrap_err();
+            assert_eq!(
+                error,
+                format!("lifecycle.ready_path `{path}` must stay on loopback")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_process_kills_sigterm_ignoring_group_child_after_grace() {
+        let temp = tempdir().unwrap();
+        let child_pid_file = temp.path().join("child.pid");
+        let leader_pid_file = temp.path().join("leader.pid");
+        let script = format!(
+            "sh -c 'trap \"\" TERM; echo $$ > \"{}\"; exec sleep 30' & echo $$ > \"{}\"; exec sleep 30",
+            child_pid_file.display(),
+            leader_pid_file.display()
+        );
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", script.as_str()]).process_group(0);
+        let child = command.spawn().unwrap();
+        let pid = child.id().expect("leader pid");
+        let child_pid = read_pid_file(&child_pid_file).await;
+        let leader_pid = read_pid_file(&leader_pid_file).await;
+        assert_eq!(leader_pid, pid);
+        assert_ne!(child_pid, pid);
+        let process = ManagedProcess {
+            child,
+            pid,
+            shutdown_grace_secs: 1,
+        };
+        let started = Instant::now();
+        stop_process(process).await;
+        let elapsed = started.elapsed();
+        assert!(
+            process_gone(child_pid),
+            "group child {child_pid} survived stop_process"
+        );
+        assert!(
+            process_gone(pid) && group_gone(pid),
+            "process group {pid} survived stop_process"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "stop_process returned before the grace period: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "stop_process exceeded the grace period by too much: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_process_returns_early_when_group_exits() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "exec sleep 30"]).process_group(0);
+        let child = command.spawn().unwrap();
+        let pid = child.id().expect("leader pid");
+        let process = ManagedProcess {
+            child,
+            pid,
+            shutdown_grace_secs: 10,
+        };
+        let started = Instant::now();
+        stop_process(process).await;
+        let elapsed = started.elapsed();
+        assert!(
+            process_gone(pid) && group_gone(pid),
+            "process group {pid} survived stop_process"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stop_process waited for the full grace period: {elapsed:?}"
         );
     }
 

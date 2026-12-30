@@ -184,10 +184,29 @@ pub struct DriverLifecycle {
     pub shutdown_grace_secs: Option<u64>,
 }
 
+const READY_PATH_MESSAGE: &str = "must be an absolute HTTP path starting with a single `/` without backslashes or control characters";
+
+fn push_optional_ready_path(path: &str, value: &Option<String>, issues: &mut Vec<ValidationIssue>) {
+    let Some(value) = value else {
+        return;
+    };
+    if value.trim().is_empty() {
+        issues.push(ValidationIssue::new(path, "must not be blank"));
+        return;
+    }
+    let valid = value.starts_with('/')
+        && !value.starts_with("//")
+        && !value.contains('\\')
+        && !value.chars().any(char::is_control);
+    if !valid {
+        issues.push(ValidationIssue::new(path, READY_PATH_MESSAGE));
+    }
+}
+
 impl Validate for DriverLifecycle {
     fn validate(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        push_optional_non_blank("ready_path", &self.ready_path, &mut issues);
+        push_optional_ready_path("ready_path", &self.ready_path, &mut issues);
         if self.ready_timeout_secs == Some(0) {
             let message = "must be greater than 0";
             issues.push(ValidationIssue::new("ready_timeout_secs", message));
@@ -327,7 +346,7 @@ pub struct LifecycleConfig {
 impl Validate for LifecycleConfig {
     fn validate(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        push_optional_non_blank("ready_path", &self.ready_path, &mut issues);
+        push_optional_ready_path("ready_path", &self.ready_path, &mut issues);
         if self.ready_timeout_secs == Some(0) {
             let message = "must be greater than 0";
             issues.push(ValidationIssue::new("ready_timeout_secs", message));

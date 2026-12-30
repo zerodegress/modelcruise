@@ -44,6 +44,8 @@ max_in_flight = 1
 min_vram = "4GiB"
 "#;
 
+const READY_PATH_MESSAGE: &str = "must be an absolute HTTP path starting with a single `/` without backslashes or control characters";
+
 fn engine_with_tables(tables: &str) -> Result<EngineDefinition, ConfigError> {
     let input = format!(
         "schema = 1\nname = \"llama.cpp\"\ntasks = [\"chat\"]\nprotocol = \"openai-http\"\n\n[exec]\ncommand = [\"llama-server\"]\n{tables}"
@@ -84,6 +86,12 @@ fn assert_issue(issues: &[ValidationIssue], path: &str, needle: &str) {
         found,
         "missing issue at `{path}` containing `{needle}`: {issues:?}"
     );
+}
+
+fn assert_exact_issue(issues: &[ValidationIssue], path: &str, message: &str) {
+    assert_eq!(issues.len(), 1, "issues: {issues:?}");
+    assert_eq!(issues[0].path, path);
+    assert_eq!(issues[0].message, message);
 }
 
 #[test]
@@ -438,6 +446,55 @@ fn lifecycle_values_must_be_positive_and_non_blank() {
         "\n[lifecycle]\nready_timeout_secs = -1\n",
     ));
     assert!(!message.is_empty());
+}
+
+#[test]
+fn lifecycle_ready_path_must_be_an_absolute_http_path() {
+    let engine = engine_with_tables("\n[lifecycle]\nready_path = \"/health\"\n").unwrap();
+    assert_eq!(engine.lifecycle.ready_path.as_deref(), Some("/health"));
+    let engine =
+        engine_with_tables("\n[lifecycle]\nready_path = \"/v1/health?verbose=1\"\n").unwrap();
+    assert_eq!(
+        engine.lifecycle.ready_path.as_deref(),
+        Some("/v1/health?verbose=1")
+    );
+    for ready_path in [
+        "@attacker.example/health",
+        "//attacker.example/health",
+        "health",
+        "/a\\b",
+    ] {
+        let tables = format!("\n[lifecycle]\nready_path = '{ready_path}'\n");
+        let issues = expect_issues(engine_with_tables(&tables));
+        assert_exact_issue(&issues, "lifecycle.ready_path", READY_PATH_MESSAGE);
+    }
+    let issues = expect_issues(engine_with_tables(
+        "\n[lifecycle]\nready_path = \"/health\\n\"\n",
+    ));
+    assert_exact_issue(&issues, "lifecycle.ready_path", READY_PATH_MESSAGE);
+
+    let lifecycle = parse_toml::<DriverLifecycle>("ready_path = \"/health\"\n").unwrap();
+    assert_eq!(lifecycle.ready_path.as_deref(), Some("/health"));
+    let lifecycle =
+        parse_toml::<DriverLifecycle>("ready_path = \"/v1/health?verbose=1\"\n").unwrap();
+    assert_eq!(
+        lifecycle.ready_path.as_deref(),
+        Some("/v1/health?verbose=1")
+    );
+    for ready_path in [
+        "@attacker.example/health",
+        "//attacker.example/health",
+        "health",
+        "/a\\b",
+    ] {
+        let input = format!("ready_path = '{ready_path}'\n");
+        let issues = expect_issues(parse_toml::<DriverLifecycle>(&input));
+        assert_exact_issue(&issues, "ready_path", READY_PATH_MESSAGE);
+    }
+    let issues = expect_issues(parse_toml::<DriverLifecycle>(
+        "ready_path = \"/health\\n\"\n",
+    ));
+    assert_exact_issue(&issues, "ready_path", READY_PATH_MESSAGE);
 }
 
 #[test]

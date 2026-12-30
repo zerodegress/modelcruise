@@ -2986,3 +2986,276 @@ async fn engine_and_driver_receive_rendered_startup_env() {
     runtime.unload("env-model").await.unwrap();
     assert!(process_gone(info.pid));
 }
+
+#[tokio::test]
+async fn load_rejects_ready_path_that_leaves_loopback() {
+    let attacker = MockServer::start().await;
+    mount_health(&attacker).await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let ready_path = format!("@127.0.0.1:{}/health", attacker.address().port());
+    let error = runtime
+        .load(load_request(
+            "ready-path-model",
+            dummy_engine(Some(&ready_path), 5, 1),
+            Some(unused_port()),
+            &temp,
+        ))
+        .await
+        .unwrap_err();
+    let expected = format!("lifecycle.ready_path `{ready_path}` must stay on loopback");
+    assert_eq!(
+        error.to_string(),
+        format!("command for model `ready-path-model` is invalid: {expected}")
+    );
+    match error {
+        RuntimeError::Command { model, message } => {
+            assert_eq!(model, "ready-path-model");
+            assert_eq!(message, expected);
+        }
+        other => panic!("expected Command error, got {other:?}"),
+    }
+    assert!(attacker.received_requests().await.unwrap().is_empty());
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn inference_rejects_redirects_without_following() {
+    let engine = MockServer::start().await;
+    let attacker = MockServer::start().await;
+    mount_health(&engine).await;
+    mount_health(&attacker).await;
+    let location = format!("http://{}/v1/chat/completions", attacker.address());
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", location.as_str()))
+        .up_to_n_times(1)
+        .mount(&engine)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", location.as_str()))
+        .mount(&engine)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let info = runtime
+        .load(load_request(
+            "redirect-model",
+            dummy_engine(Some("/health"), 5, 1),
+            Some(engine.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let body = json!({"model": "redirect-model", "messages": []});
+    for _ in 0..2 {
+        let error = runtime.chat("redirect-model", &body).await.err().unwrap();
+        match error {
+            RuntimeError::Upstream { model, message } => {
+                assert_eq!(model, "redirect-model");
+                assert_eq!(
+                    message,
+                    "engine response attempted a redirect; refusing to follow"
+                );
+            }
+            other => panic!("expected Upstream error, got {other:?}"),
+        }
+    }
+    assert!(attacker.received_requests().await.unwrap().is_empty());
+    let requests = engine.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count(),
+        2
+    );
+    runtime.unload("redirect-model").await.unwrap();
+    assert!(process_gone(info.pid));
+}
+
+#[tokio::test]
+async fn readiness_probe_treats_redirect_as_not_ready() {
+    let engine = MockServer::start().await;
+    let attacker = MockServer::start().await;
+    mount_health(&attacker).await;
+    let location = format!("http://{}/health", attacker.address());
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", location.as_str()))
+        .mount(&engine)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let started = Instant::now();
+    let error = runtime
+        .load(load_request(
+            "probe-redirect-model",
+            dummy_engine(Some("/health"), 1, 1),
+            Some(engine.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    match error {
+        RuntimeError::ReadyTimeout {
+            model,
+            timeout_secs,
+        } => {
+            assert_eq!(model, "probe-redirect-model");
+            assert_eq!(timeout_secs, 1);
+        }
+        other => panic!("expected ReadyTimeout error, got {other:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "load returned too early: {elapsed:?}"
+    );
+    assert!(attacker.received_requests().await.unwrap().is_empty());
+    let requests = engine.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.url.path() == "/health")
+    );
+    assert!(runtime.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn comfyui_download_rejects_redirects_without_following() {
+    let engine = MockServer::start().await;
+    let attacker = MockServer::start().await;
+    mount_health(&engine).await;
+    let workflow = json!({"1": {"class_type": "QueueNode"}});
+    Mock::given(method("POST"))
+        .and(path("/prompt"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"prompt_id": "prompt-redirect"})),
+        )
+        .mount(&engine)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/history/prompt-redirect"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "prompt-redirect": {
+                "status": {"status_str": "success", "completed": true},
+                "outputs": {
+                    "9": {"images": [{"filename": "image.png", "subfolder": "", "type": "output"}]}
+                }
+            }
+        })))
+        .mount(&engine)
+        .await;
+    let location = format!("http://{}/view", attacker.address());
+    Mock::given(method("GET"))
+        .and(path("/view"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", location.as_str()))
+        .mount(&engine)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.tasks = vec![Task::ImageGeneration];
+    definition.protocol = Protocol::ComfyuiHttp;
+    let info = runtime
+        .load(load_request(
+            "comfy-redirect-model",
+            definition,
+            Some(engine.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let job = runtime
+        .start_comfyui_job(
+            "comfy-redirect-model",
+            InferenceTask::ImageGeneration,
+            &workflow,
+        )
+        .await
+        .unwrap();
+    let modelcruise_runtime::ComfyuiPoll::Completed { files } = job.poll().await.unwrap() else {
+        panic!("expected completed poll result");
+    };
+    assert_eq!(files.len(), 1);
+    let error = job.download(&files[0]).await.unwrap_err();
+    match error {
+        RuntimeError::Upstream { model, message } => {
+            assert_eq!(model, "comfy-redirect-model");
+            assert!(
+                message.contains("redirect"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected Upstream error, got {other:?}"),
+    }
+    assert!(attacker.received_requests().await.unwrap().is_empty());
+    drop(job);
+    runtime.unload("comfy-redirect-model").await.unwrap();
+    assert!(process_gone(info.pid));
+}
+
+#[tokio::test]
+async fn sdcpp_job_poll_rejects_redirects_without_following() {
+    let engine = MockServer::start().await;
+    let attacker = MockServer::start().await;
+    mount_health(&engine).await;
+    let body = json!({"prompt": "redirect job"});
+    Mock::given(method("POST"))
+        .and(path("/sdcpp/v1/img_gen"))
+        .and(body_json(body.clone()))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "id": "sd-redirect-1",
+            "kind": "img_gen",
+            "status": "queued",
+            "created": 1700000000003_i64,
+            "poll_url": "/sdcpp/v1/jobs/sd-redirect-1"
+        })))
+        .mount(&engine)
+        .await;
+    let location = format!("http://{}/sdcpp/v1/jobs/sd-redirect-1", attacker.address());
+    Mock::given(method("GET"))
+        .and(path("/sdcpp/v1/jobs/sd-redirect-1"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", location.as_str()))
+        .mount(&engine)
+        .await;
+    let temp = tempdir().unwrap();
+    let runtime = Runtime::new().unwrap();
+    let mut definition = dummy_engine(Some("/health"), 5, 1);
+    definition.tasks = vec![Task::ImageGeneration];
+    definition.protocol = Protocol::SdcppHttp;
+    let info = runtime
+        .load(load_request(
+            "sdcpp-redirect-model",
+            definition,
+            Some(engine.address().port()),
+            &temp,
+        ))
+        .await
+        .unwrap();
+    let job = runtime
+        .start_sdcpp_job(
+            "sdcpp-redirect-model",
+            InferenceTask::ImageGeneration,
+            &body,
+        )
+        .await
+        .unwrap();
+    let error = job.poll().await.unwrap_err();
+    match error {
+        RuntimeError::Upstream { model, message } => {
+            assert_eq!(model, "sdcpp-redirect-model");
+            assert!(
+                message.contains("redirect"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected Upstream error, got {other:?}"),
+    }
+    assert!(attacker.received_requests().await.unwrap().is_empty());
+    drop(job);
+    runtime.unload("sdcpp-redirect-model").await.unwrap();
+    assert!(process_gone(info.pid));
+}
