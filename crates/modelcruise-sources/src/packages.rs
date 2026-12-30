@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
+
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_PACKAGE_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InstalledPackage {
@@ -298,6 +303,8 @@ pub async fn install_package(
             && installed.lifecycle == package.lifecycle
             && installed.template_target == template_target
             && template_matches
+            && declared_digest(package)
+                .is_none_or(|expected| installed.digest.eq_ignore_ascii_case(&expected))
         {
             return Ok(InstallResult {
                 package: installed,
@@ -807,6 +814,56 @@ fn match_archive(
     }
 }
 
+#[derive(Debug)]
+enum LimitedCopyError {
+    LimitExceeded,
+    Io(std::io::Error),
+}
+
+fn copy_limited<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    limit: u64,
+) -> Result<u64, LimitedCopyError> {
+    let mut copied = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer).map_err(LimitedCopyError::Io)?;
+        if read == 0 {
+            break;
+        }
+        let read = read as u64;
+        if read > limit - copied {
+            return Err(LimitedCopyError::LimitExceeded);
+        }
+        writer
+            .write_all(&buffer[..read as usize])
+            .map_err(LimitedCopyError::Io)?;
+        copied += read;
+    }
+    Ok(copied)
+}
+
+fn limited_copy_error(
+    name: &str,
+    raw_name: &str,
+    limit: u64,
+    error: LimitedCopyError,
+) -> PackagesError {
+    match error {
+        LimitedCopyError::LimitExceeded => PackagesError::Archive {
+            name: name.to_string(),
+            message: format!(
+                "entry `{raw_name}` exceeds the remaining uncompressed size limit of {limit} bytes"
+            ),
+        },
+        LimitedCopyError::Io(error) => PackagesError::Archive {
+            name: name.to_string(),
+            message: format!("failed to extract `{raw_name}`: {error}"),
+        },
+    }
+}
+
 fn extract_zip(name: &str, artifact: &Path, files_root: &Path) -> Result<(), PackagesError> {
     let file = fs::File::open(artifact).map_err(|error| PackagesError::Archive {
         name: name.to_string(),
@@ -816,6 +873,17 @@ fn extract_zip(name: &str, artifact: &Path, files_root: &Path) -> Result<(), Pac
         name: name.to_string(),
         message: format!("failed to read zip archive: {error}"),
     })?;
+    let entry_count = archive.len();
+    if entry_count > MAX_ARCHIVE_ENTRIES {
+        return Err(PackagesError::Archive {
+            name: name.to_string(),
+            message: format!(
+                "zip archive has {entry_count} entries, exceeding the limit of {MAX_ARCHIVE_ENTRIES} entries"
+            ),
+        });
+    }
+    let mut declared_bytes = 0_u64;
+    let mut extracted_bytes = 0_u64;
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
@@ -869,6 +937,26 @@ fn extract_zip(name: &str, artifact: &Path, files_root: &Path) -> Result<(), Pac
                 name: name.to_string(),
                 message: format!("unsafe zip entry `{raw_name}`: {message}"),
             })?;
+        let declared = entry.size();
+        if declared > MAX_ENTRY_BYTES {
+            return Err(PackagesError::Archive {
+                name: name.to_string(),
+                message: format!(
+                    "zip entry `{raw_name}` declares {declared} bytes, exceeding the per-entry limit of {MAX_ENTRY_BYTES} bytes"
+                ),
+            });
+        }
+        match declared_bytes.checked_add(declared) {
+            Some(total) if total <= MAX_ARCHIVE_UNCOMPRESSED_BYTES => declared_bytes = total,
+            _ => {
+                return Err(PackagesError::Archive {
+                    name: name.to_string(),
+                    message: format!(
+                        "zip archive declares uncompressed data exceeding the limit of {MAX_ARCHIVE_UNCOMPRESSED_BYTES} bytes"
+                    ),
+                });
+            }
+        }
         let dest = files_root.join(&relative);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|error| PackagesError::Archive {
@@ -880,10 +968,11 @@ fn extract_zip(name: &str, artifact: &Path, files_root: &Path) -> Result<(), Pac
             name: name.to_string(),
             message: format!("failed to create `{raw_name}`: {error}"),
         })?;
-        std::io::copy(&mut entry, &mut output).map_err(|error| PackagesError::Archive {
-            name: name.to_string(),
-            message: format!("failed to extract `{raw_name}`: {error}"),
-        })?;
+        let remaining = MAX_ARCHIVE_UNCOMPRESSED_BYTES - extracted_bytes;
+        let entry_limit = remaining.min(MAX_ENTRY_BYTES);
+        let copied = copy_limited(&mut entry, &mut output, entry_limit)
+            .map_err(|error| limited_copy_error(name, &raw_name, entry_limit, error))?;
+        extracted_bytes += copied;
         drop(output);
         let executable = unix_mode.is_some_and(|mode| mode & 0o111 != 0);
         set_file_permissions(&dest, executable).map_err(|error| PackagesError::Archive {
@@ -903,11 +992,21 @@ fn extract_tar<R: Read>(
         name: name.to_string(),
         message: format!("failed to read archive: {error}"),
     })?;
+    let mut entry_count = 0_usize;
+    let mut declared_bytes = 0_u64;
+    let mut extracted_bytes = 0_u64;
     for entry in entries {
         let mut entry = entry.map_err(|error| PackagesError::Archive {
             name: name.to_string(),
             message: format!("failed to read archive entry: {error}"),
         })?;
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(PackagesError::Archive {
+                name: name.to_string(),
+                message: format!("tar archive exceeds the limit of {MAX_ARCHIVE_ENTRIES} entries"),
+            });
+        }
         let path_bytes = entry.path_bytes();
         let raw_path = String::from_utf8_lossy(&path_bytes).into_owned();
         let relative = match normalize_archive_member(&raw_path) {
@@ -943,6 +1042,28 @@ fn extract_tar<R: Read>(
                         name: name.to_string(),
                         message: format!("missing mode for `{raw_path}`: {error}"),
                     })?;
+                let declared = entry.size();
+                if declared > MAX_ENTRY_BYTES {
+                    return Err(PackagesError::Archive {
+                        name: name.to_string(),
+                        message: format!(
+                            "tar entry `{raw_path}` declares {declared} bytes, exceeding the per-entry limit of {MAX_ENTRY_BYTES} bytes"
+                        ),
+                    });
+                }
+                match declared_bytes.checked_add(declared) {
+                    Some(total) if total <= MAX_ARCHIVE_UNCOMPRESSED_BYTES => {
+                        declared_bytes = total
+                    }
+                    _ => {
+                        return Err(PackagesError::Archive {
+                            name: name.to_string(),
+                            message: format!(
+                                "tar archive declares uncompressed data exceeding the limit of {MAX_ARCHIVE_UNCOMPRESSED_BYTES} bytes"
+                            ),
+                        });
+                    }
+                }
                 check_no_symlink_ancestors(files_root, &relative)
                     .and_then(|()| check_destination_not_symlink(files_root, &relative))
                     .map_err(|message| PackagesError::Archive {
@@ -960,10 +1081,11 @@ fn extract_tar<R: Read>(
                         name: name.to_string(),
                         message: format!("failed to create `{raw_path}`: {error}"),
                     })?;
-                std::io::copy(&mut entry, &mut output).map_err(|error| PackagesError::Archive {
-                    name: name.to_string(),
-                    message: format!("failed to extract `{raw_path}`: {error}"),
-                })?;
+                let remaining = MAX_ARCHIVE_UNCOMPRESSED_BYTES - extracted_bytes;
+                let entry_limit = remaining.min(MAX_ENTRY_BYTES);
+                let copied = copy_limited(&mut entry, &mut output, entry_limit)
+                    .map_err(|error| limited_copy_error(name, &raw_path, entry_limit, error))?;
+                extracted_bytes += copied;
                 drop(output);
                 set_file_permissions(&dest, mode & 0o111 != 0).map_err(|error| {
                     PackagesError::Archive {
@@ -1654,7 +1776,7 @@ fn localize_artifact(
             let tag = required_source_field(source.tag.as_deref(), "github-release", "tag")?;
             let asset = required_source_field(source.asset.as_deref(), "github-release", "asset")?;
             Ok(ArtifactLocation::Remote {
-                url: github_release_url(repo, tag, asset),
+                url: github_release_url(repo, tag, asset)?,
                 name: asset.to_string(),
             })
         }
@@ -1665,7 +1787,7 @@ fn localize_artifact(
             let tag = required_source_field(source.tag.as_deref(), "forgejo-release", "tag")?;
             let asset = required_source_field(source.asset.as_deref(), "forgejo-release", "asset")?;
             Ok(ArtifactLocation::Remote {
-                url: forgejo_release_url(server, repo, tag, asset),
+                url: forgejo_release_url(server, repo, tag, asset)?,
                 name: asset.to_string(),
             })
         }
@@ -1685,15 +1807,94 @@ fn required_source_field<'a>(
     }
 }
 
-fn github_release_url(repo: &str, tag: &str, asset: &str) -> String {
-    format!("https://github.com/{repo}/releases/download/{tag}/{asset}")
+fn release_path_segments<'a>(field: &str, value: &'a str) -> Result<Vec<&'a str>, PackagesError> {
+    let segments: Vec<&str> = value.split('/').collect();
+    if segments
+        .iter()
+        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return Err(PackagesError::Source {
+            message: format!(
+                "invalid release path `{value}` in `{field}`: must be a non-empty path segment list without empty, `.`, or `..` segments"
+            ),
+        });
+    }
+    Ok(segments)
 }
 
-fn forgejo_release_url(server: &str, repo: &str, tag: &str, asset: &str) -> String {
-    format!(
-        "{}/{repo}/releases/download/{tag}/{asset}",
-        server.trim_end_matches('/')
-    )
+fn github_release_url(repo: &str, tag: &str, asset: &str) -> Result<String, PackagesError> {
+    let repo_segments = release_path_segments("repo", repo)?;
+    let tag_segments = release_path_segments("tag", tag)?;
+    let asset_segments = release_path_segments("asset", asset)?;
+    let mut url =
+        reqwest::Url::parse("https://github.com/").map_err(|error| PackagesError::Source {
+            message: format!("invalid release path: invalid github release base URL: {error}"),
+        })?;
+    let Ok(mut path) = url.path_segments_mut() else {
+        return Err(PackagesError::Source {
+            message: "invalid release path: github release base URL cannot hold path segments"
+                .to_string(),
+        });
+    };
+    path.pop_if_empty();
+    for segment in repo_segments {
+        path.push(segment);
+    }
+    path.push("releases").push("download");
+    for segment in tag_segments {
+        path.push(segment);
+    }
+    for segment in asset_segments {
+        path.push(segment);
+    }
+    drop(path);
+    Ok(url.to_string())
+}
+
+fn forgejo_release_url(
+    server: &str,
+    repo: &str,
+    tag: &str,
+    asset: &str,
+) -> Result<String, PackagesError> {
+    let mut url = reqwest::Url::parse(server).map_err(|error| PackagesError::Source {
+        message: format!("invalid forgejo release server `{server}`: {error}"),
+    })?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(PackagesError::Source {
+            message: format!(
+                "invalid forgejo release server `{server}`: must be an http or https URL without credentials, query, or fragment"
+            ),
+        });
+    }
+    let repo_segments = release_path_segments("repo", repo)?;
+    let tag_segments = release_path_segments("tag", tag)?;
+    let asset_segments = release_path_segments("asset", asset)?;
+    let Ok(mut path) = url.path_segments_mut() else {
+        return Err(PackagesError::Source {
+            message: format!(
+                "invalid forgejo release server `{server}`: URL cannot hold path segments"
+            ),
+        });
+    };
+    path.pop_if_empty();
+    for segment in repo_segments {
+        path.push(segment);
+    }
+    path.push("releases").push("download");
+    for segment in tag_segments {
+        path.push(segment);
+    }
+    for segment in asset_segments {
+        path.push(segment);
+    }
+    drop(path);
+    Ok(url.to_string())
 }
 
 fn https_artifact_name(url: &str) -> Result<String, PackagesError> {
@@ -1722,6 +1923,14 @@ fn verify_checksum(label: &str, expected: Option<&str>, actual: &str) -> Result<
     Ok(())
 }
 
+fn declared_digest(package: &PackageManifest) -> Option<String> {
+    package
+        .source
+        .sha256
+        .as_deref()
+        .map(|value| format!("sha256:{}", value.to_ascii_lowercase()))
+}
+
 fn hash_local_file(path: &Path) -> Result<String, PackagesError> {
     let mut file = fs::File::open(path).map_err(|error| PackagesError::Io {
         message: format!("failed to open local package artifact: {error}"),
@@ -1743,6 +1952,15 @@ fn hash_local_file(path: &Path) -> Result<String, PackagesError> {
 async fn download_artifact(url: &str, dest: &Path) -> Result<String, PackagesError> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("modelcruise/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 5 {
+                attempt.error("too many redirects")
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("redirect to non-https URL is not allowed")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|error| PackagesError::Download {
             url: url.to_string(),
@@ -1754,7 +1972,7 @@ async fn download_artifact(url: &str, dest: &Path) -> Result<String, PackagesErr
         .await
         .map_err(|error| PackagesError::Download {
             url: url.to_string(),
-            message: error.to_string(),
+            message: reqwest_error_message(&error),
         })?;
     let status = response.status();
     if !status.is_success() {
@@ -1763,33 +1981,73 @@ async fn download_artifact(url: &str, dest: &Path) -> Result<String, PackagesErr
             message: format!("unexpected HTTP status {status}"),
         });
     }
+    if let Some(length) = response.content_length()
+        && length > MAX_PACKAGE_DOWNLOAD_BYTES
+    {
+        return Err(PackagesError::Download {
+            url: url.to_string(),
+            message: format!(
+                "response content length {length} exceeds the byte limit of {MAX_PACKAGE_DOWNLOAD_BYTES} bytes"
+            ),
+        });
+    }
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|error| PackagesError::Io {
             message: format!("failed to create package download file: {error}"),
         })?;
-    let mut stream = response.bytes_stream();
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| PackagesError::Download {
-            url: url.to_string(),
-            message: error.to_string(),
-        })?;
-        if chunk.is_empty() {
-            continue;
-        }
-        hasher.update(&chunk[..]);
-        file.write_all(&chunk)
-            .await
-            .map_err(|error| PackagesError::Io {
-                message: format!("failed to write package download: {error}"),
+    let result: Result<String, PackagesError> = async {
+        let mut stream = response.bytes_stream();
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0_u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| PackagesError::Download {
+                url: url.to_string(),
+                message: reqwest_error_message(&error),
             })?;
+            if chunk.is_empty() {
+                continue;
+            }
+            match downloaded.checked_add(chunk.len() as u64) {
+                Some(total) if total <= MAX_PACKAGE_DOWNLOAD_BYTES => downloaded = total,
+                _ => {
+                    return Err(PackagesError::Download {
+                        url: url.to_string(),
+                        message: format!(
+                            "package download exceeds the byte limit of {MAX_PACKAGE_DOWNLOAD_BYTES} bytes"
+                        ),
+                    });
+                }
+            }
+            hasher.update(&chunk[..]);
+            file.write_all(&chunk)
+                .await
+                .map_err(|error| PackagesError::Io {
+                    message: format!("failed to write package download: {error}"),
+                })?;
+        }
+        file.flush().await.map_err(|error| PackagesError::Io {
+            message: format!("failed to flush package download: {error}"),
+        })?;
+        Ok(hex::encode(hasher.finalize()))
     }
-    file.flush().await.map_err(|error| PackagesError::Io {
-        message: format!("failed to flush package download: {error}"),
-    })?;
-    drop(file);
-    Ok(hex::encode(hasher.finalize()))
+    .await;
+    if result.is_err() {
+        drop(file);
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    result
+}
+
+fn reqwest_error_message(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 #[cfg(test)]
@@ -1799,7 +2057,7 @@ mod tests {
     #[test]
     fn release_urls_build_expected_strings() {
         assert_eq!(
-            github_release_url("example/tiny-engine", "v1.0.0", "tiny-engine.tar.gz"),
+            github_release_url("example/tiny-engine", "v1.0.0", "tiny-engine.tar.gz").unwrap(),
             "https://github.com/example/tiny-engine/releases/download/v1.0.0/tiny-engine.tar.gz"
         );
         assert_eq!(
@@ -1808,7 +2066,8 @@ mod tests {
                 "example/tiny-engine",
                 "v1.0.0",
                 "tiny-engine.zip"
-            ),
+            )
+            .unwrap(),
             "https://git.example.com/example/tiny-engine/releases/download/v1.0.0/tiny-engine.zip"
         );
         assert_eq!(
@@ -1817,9 +2076,112 @@ mod tests {
                 "example/tiny-engine",
                 "v1",
                 "tiny-engine.tar.gz"
-            ),
+            )
+            .unwrap(),
             "https://git.example.com/base/example/tiny-engine/releases/download/v1/tiny-engine.tar.gz"
         );
+    }
+
+    #[test]
+    fn release_urls_reject_invalid_paths_and_servers() {
+        for (repo, tag, asset) in [
+            ("", "v1", "asset"),
+            ("example/", "v1", "asset"),
+            ("example//repo", "v1", "asset"),
+            ("example/./repo", "v1", "asset"),
+            ("example/../repo", "v1", "asset"),
+            ("example/repo", "", "asset"),
+            ("example/repo", "v1", "a/./b"),
+            ("example/repo", "v1", "a/../b"),
+        ] {
+            let error = github_release_url(repo, tag, asset).unwrap_err();
+            let message = error.to_string();
+            assert!(matches!(error, PackagesError::Source { .. }), "{message}");
+            assert!(message.contains("invalid release path"), "{message}");
+        }
+        for server in [
+            "not a url",
+            "ftp://git.example.com",
+            "https://user:secret@git.example.com",
+            "https://git.example.com?token=1",
+            "https://git.example.com/#fragment",
+        ] {
+            let error =
+                forgejo_release_url(server, "example/repo", "v1", "asset.tar.gz").unwrap_err();
+            let message = error.to_string();
+            assert!(matches!(error, PackagesError::Source { .. }), "{message}");
+            assert!(
+                message.contains("invalid forgejo release server"),
+                "{message}"
+            );
+        }
+        let mut with_password = reqwest::Url::parse("https://git.example.com").unwrap();
+        with_password.set_password(Some("secret")).unwrap();
+        let error =
+            forgejo_release_url(with_password.as_str(), "example/repo", "v1", "asset").unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(error, PackagesError::Source { .. }), "{message}");
+        assert!(
+            message.contains("invalid forgejo release server"),
+            "{message}"
+        );
+        assert_eq!(
+            forgejo_release_url(
+                "http://git.example.com:8080/",
+                "example/repo",
+                "v1",
+                "asset.tar.gz"
+            )
+            .unwrap(),
+            "http://git.example.com:8080/example/repo/releases/download/v1/asset.tar.gz"
+        );
+        for (repo, tag, asset) in [
+            ("example/../repo", "v1", "asset"),
+            ("example/repo", "v1", "asset/"),
+            ("example/repo", ".", "asset"),
+            ("example/repo", "v1", ".."),
+        ] {
+            let error =
+                forgejo_release_url("https://git.example.com", repo, tag, asset).unwrap_err();
+            let message = error.to_string();
+            assert!(matches!(error, PackagesError::Source { .. }), "{message}");
+            assert!(message.contains("invalid release path"), "{message}");
+        }
+    }
+
+    #[test]
+    fn copy_limited_enforces_tiny_limits() {
+        let mut source = std::io::Cursor::new(b"0123456789".to_vec());
+        let mut output = Vec::new();
+        assert_eq!(copy_limited(&mut source, &mut output, 10).unwrap(), 10);
+        assert_eq!(output, b"0123456789");
+
+        let mut source = std::io::Cursor::new(b"0123456789".to_vec());
+        let mut output = Vec::new();
+        let error = copy_limited(&mut source, &mut output, 4).unwrap_err();
+        assert!(matches!(error, LimitedCopyError::LimitExceeded));
+        assert!(output.is_empty());
+
+        let mut source = std::io::Cursor::new(Vec::new());
+        let mut output = Vec::new();
+        assert_eq!(copy_limited(&mut source, &mut output, 0).unwrap(), 0);
+        assert!(output.is_empty());
+
+        let mut source = std::io::Cursor::new(b"x".to_vec());
+        let mut output = Vec::new();
+        assert!(matches!(
+            copy_limited(&mut source, &mut output, 0),
+            Err(LimitedCopyError::LimitExceeded)
+        ));
+
+        let data = vec![b'a'; 100_000];
+        let mut source = std::io::Cursor::new(data);
+        let mut output = Vec::new();
+        assert!(matches!(
+            copy_limited(&mut source, &mut output, 99_999),
+            Err(LimitedCopyError::LimitExceeded)
+        ));
+        assert!(output.len() <= 99_999);
     }
 
     #[test]

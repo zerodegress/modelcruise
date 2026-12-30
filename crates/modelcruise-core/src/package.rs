@@ -144,12 +144,83 @@ fn check_allowed(issues: &mut Vec<ValidationIssue>, path: &str, present: bool, k
 }
 
 fn push_repo(path: &str, value: &str, issues: &mut Vec<ValidationIssue>) {
-    let mut parts = value.split('/');
-    let owner = parts.next().unwrap_or_default();
-    let name = parts.next().unwrap_or_default();
-    let valid = parts.next().is_none() && !owner.trim().is_empty() && !name.trim().is_empty();
+    let parts: Vec<&str> = value.split('/').collect();
+    let valid = parts.len() == 2
+        && parts
+            .iter()
+            .all(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
+        && !value.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || matches!(character, '?' | '#' | '@' | '\\')
+        });
     if !valid {
         issues.push(ValidationIssue::new(path, "must have the form owner/name"));
+    }
+}
+
+const FORGEJO_SERVER_MESSAGE: &str =
+    "must be an absolute https:// URL without credentials, query, or fragment";
+
+fn is_valid_forgejo_server(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest
+        .split_once('/')
+        .map_or(rest, |(authority, _)| authority);
+    !authority.is_empty()
+        && !authority.starts_with(':')
+        && !authority.ends_with(':')
+        && !value.bytes().any(|byte| {
+            byte.is_ascii_whitespace()
+                || byte.is_ascii_control()
+                || matches!(byte, b'@' | b'?' | b'#' | b'\\')
+        })
+}
+
+fn push_optional_forgejo_server(
+    path: &str,
+    value: &Option<String>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let Some(value) = value else {
+        return;
+    };
+    if value.trim().is_empty() {
+        issues.push(ValidationIssue::new(path, "must not be blank"));
+        return;
+    }
+    if !is_valid_forgejo_server(value) {
+        issues.push(ValidationIssue::new(path, FORGEJO_SERVER_MESSAGE));
+    }
+}
+
+const RELEASE_PATH_MESSAGE: &str = "must be a non-empty path segment list without `.`, `..`, `?`, `#`, backslashes, or control characters";
+
+fn is_valid_release_segment_list(value: &str) -> bool {
+    !value
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '\\' | '?' | '#'))
+        && value
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn push_optional_release_segment_list(
+    path: &str,
+    value: &Option<String>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let Some(value) = value else {
+        return;
+    };
+    if value.trim().is_empty() {
+        issues.push(ValidationIssue::new(path, "must not be blank"));
+        return;
+    }
+    if !is_valid_release_segment_list(value) {
+        issues.push(ValidationIssue::new(path, RELEASE_PATH_MESSAGE));
     }
 }
 
@@ -166,8 +237,8 @@ impl Validate for PackageSource {
                 if let Some(repo) = &self.repo {
                     push_repo("repo", repo, &mut issues);
                 }
-                push_optional_non_blank("tag", &self.tag, &mut issues);
-                push_optional_non_blank("asset", &self.asset, &mut issues);
+                push_optional_release_segment_list("tag", &self.tag, &mut issues);
+                push_optional_release_segment_list("asset", &self.asset, &mut issues);
                 if let Some(sha256) = &self.sha256 {
                     push_sha256("sha256", sha256, &mut issues);
                 }
@@ -181,12 +252,12 @@ impl Validate for PackageSource {
                 check_required(&mut issues, "tag", self.tag.is_some(), kind);
                 check_required(&mut issues, "asset", self.asset.is_some(), kind);
                 check_required(&mut issues, "sha256", self.sha256.is_some(), kind);
-                push_optional_non_blank("server", &self.server, &mut issues);
+                push_optional_forgejo_server("server", &self.server, &mut issues);
                 if let Some(repo) = &self.repo {
                     push_repo("repo", repo, &mut issues);
                 }
-                push_optional_non_blank("tag", &self.tag, &mut issues);
-                push_optional_non_blank("asset", &self.asset, &mut issues);
+                push_optional_release_segment_list("tag", &self.tag, &mut issues);
+                push_optional_release_segment_list("asset", &self.asset, &mut issues);
                 if let Some(sha256) = &self.sha256 {
                     push_sha256("sha256", sha256, &mut issues);
                 }

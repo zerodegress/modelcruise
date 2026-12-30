@@ -47,6 +47,12 @@ asset = "polystrata-go-linux-x86_64.tar.gz"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 "#;
 
+const READY_PATH_MESSAGE: &str = "must be an absolute HTTP path starting with a single `/` without backslashes or control characters";
+const FORGEJO_SERVER_MESSAGE: &str =
+    "must be an absolute https:// URL without credentials, query, or fragment";
+const RELEASE_PATH_MESSAGE: &str = "must be a non-empty path segment list without `.`, `..`, `?`, `#`, backslashes, or control characters";
+const REPO_MESSAGE: &str = "must have the form owner/name";
+
 fn engine_package(fields: &str) -> Result<PackageManifest, ConfigError> {
     let input = format!(
         "schema = 1\nkind = \"engine\"\nname = \"example-engine-cpu\"\nversion = \"1.0.0\"\nvariant = \"cpu\"\nprovides = [{{ engine = \"example-engine\", version = \"1.0.0\" }}]\n{fields}\n[source]\nkind = \"local\"\npath = \"packages/example-engine-cpu-1.0.0.tar.gz\"\n"
@@ -82,6 +88,32 @@ fn engine_package_with_source(source_body: &str) -> Result<PackageManifest, Conf
     parse_toml(&input)
 }
 
+fn forgejo_package_with_server(server_literal: &str) -> Result<PackageManifest, ConfigError> {
+    let sha = "0".repeat(64);
+    let body = format!(
+        "kind = \"forgejo-release\"\nserver = {server_literal}\nrepo = \"example/repo\"\ntag = \"v1.0.0\"\nasset = \"asset.tar.gz\"\nsha256 = \"{sha}\"\n"
+    );
+    engine_package_with_source(&body)
+}
+
+fn release_package_with_fields(
+    forgejo: bool,
+    tag_literal: &str,
+    asset_literal: &str,
+) -> Result<PackageManifest, ConfigError> {
+    let sha = "0".repeat(64);
+    let body = if forgejo {
+        format!(
+            "kind = \"forgejo-release\"\nserver = \"https://git.example.com\"\nrepo = \"example/repo\"\ntag = {tag_literal}\nasset = {asset_literal}\nsha256 = \"{sha}\"\n"
+        )
+    } else {
+        format!(
+            "kind = \"github-release\"\nrepo = \"example/repo\"\ntag = {tag_literal}\nasset = {asset_literal}\nsha256 = \"{sha}\"\n"
+        )
+    };
+    engine_package_with_source(&body)
+}
+
 fn expect_issues(result: Result<PackageManifest, ConfigError>) -> Vec<ValidationIssue> {
     match result {
         Err(ConfigError::Validation(issues)) => issues,
@@ -103,6 +135,11 @@ fn assert_issue(issues: &[ValidationIssue], path: &str, needle: &str) {
         found,
         "missing issue at `{path}` containing `{needle}`: {issues:?}"
     );
+}
+fn assert_exact_issue(issues: &[ValidationIssue], path: &str, message: &str) {
+    assert_eq!(issues.len(), 1, "issues: {issues:?}");
+    assert_eq!(issues[0].path, path);
+    assert_eq!(issues[0].message, message);
 }
 #[test]
 fn valid_engine_package_fixture_parses() {
@@ -349,12 +386,134 @@ fn package_source_github_release_rules() {
 #[test]
 fn package_source_repo_must_be_owner_and_name() {
     let sha = "0".repeat(64);
-    for repo in ["owner", "owner/", "/name", "a/b/c", " / "] {
+    for repo in [
+        "owner",
+        "owner/",
+        "/name",
+        "a/b/c",
+        " / ",
+        "./name",
+        "../name",
+        "owner/.",
+        "owner/..",
+        "owner/name with space",
+        "owner/na?me",
+        "owner/na#me",
+        "owner/na@me",
+        r"owner/na\me",
+    ] {
         let body = format!(
-            "kind = \"github-release\"\nrepo = \"{repo}\"\ntag = \"v1.0.0\"\nasset = \"asset.tar.gz\"\nsha256 = \"{sha}\"\n"
+            "kind = \"github-release\"\nrepo = '{repo}'\ntag = \"v1.0.0\"\nasset = \"asset.tar.gz\"\nsha256 = \"{sha}\"\n"
         );
         let issues = expect_issues(engine_package_with_source(&body));
-        assert_issue(&issues, "source.repo", "owner/name");
+        assert_exact_issue(&issues, "source.repo", REPO_MESSAGE);
+    }
+    for repo in ["\"owner/na\\u0001me\"", "\"owner/na\\tme\""] {
+        let body = format!(
+            "kind = \"github-release\"\nrepo = {repo}\ntag = \"v1.0.0\"\nasset = \"asset.tar.gz\"\nsha256 = \"{sha}\"\n"
+        );
+        let issues = expect_issues(engine_package_with_source(&body));
+        assert_exact_issue(&issues, "source.repo", REPO_MESSAGE);
+    }
+}
+
+#[test]
+fn package_source_forgejo_release_server_must_be_https_without_credentials_or_query() {
+    for server in [
+        "https://git.example.com",
+        "https://git.example.com/base",
+        "https://git.example.com:8443/base",
+    ] {
+        let literal = format!("'{server}'");
+        let package = forgejo_package_with_server(&literal).unwrap();
+        assert_eq!(package.source.server.as_deref(), Some(server));
+    }
+    for server in [
+        "http://example.com",
+        "file:///tmp/x",
+        "https://user:example@example.com",
+        "https://example.com/path?x=1#y",
+    ] {
+        let literal = format!("'{server}'");
+        let issues = expect_issues(forgejo_package_with_server(&literal));
+        assert_exact_issue(&issues, "source.server", FORGEJO_SERVER_MESSAGE);
+    }
+    for server_literal in [
+        "'https://'",
+        "'https:///path'",
+        "'https://example.com:'",
+        "'https://:8443'",
+        "'https://example.com/path with space'",
+        r"'https://example.com/a\b'",
+        "'https://example.com/path?x=1'",
+        "'https://example.com/path#fragment'",
+        "\"https://example.com/a\\u0001b\"",
+    ] {
+        let issues = expect_issues(forgejo_package_with_server(server_literal));
+        assert_exact_issue(&issues, "source.server", FORGEJO_SERVER_MESSAGE);
+    }
+}
+
+#[test]
+fn release_tag_and_asset_must_be_safe_segment_lists() {
+    let invalid = ["../x", "a?b", "a#b", "a\\b", ".", "..", "a//b"];
+    for forgejo in [false, true] {
+        for field in ["tag", "asset"] {
+            for value in invalid {
+                let literal = format!("'{value}'");
+                let tag = if field == "tag" {
+                    literal.as_str()
+                } else {
+                    "'v1.0.0'"
+                };
+                let asset = if field == "asset" {
+                    literal.as_str()
+                } else {
+                    "'asset.tar.gz'"
+                };
+                let issues = expect_issues(release_package_with_fields(forgejo, tag, asset));
+                let path = format!("source.{field}");
+                assert_exact_issue(&issues, &path, RELEASE_PATH_MESSAGE);
+            }
+            for value in ["release/v1.0", "v1.0.0", "asset.tar.gz"] {
+                let literal = format!("'{value}'");
+                let tag = if field == "tag" {
+                    literal.as_str()
+                } else {
+                    "'v1.0.0'"
+                };
+                let asset = if field == "asset" {
+                    literal.as_str()
+                } else {
+                    "'asset.tar.gz'"
+                };
+                let package = release_package_with_fields(forgejo, tag, asset).unwrap();
+                let actual = if field == "tag" {
+                    package.source.tag.as_deref()
+                } else {
+                    package.source.asset.as_deref()
+                };
+                assert_eq!(actual, Some(value), "forgejo={forgejo} field={field}");
+            }
+        }
+    }
+    for forgejo in [false, true] {
+        for field in ["tag", "asset"] {
+            let control_literal = "\"a\\u0001b\"";
+            let tag = if field == "tag" {
+                control_literal
+            } else {
+                "'v1.0.0'"
+            };
+            let asset = if field == "asset" {
+                control_literal
+            } else {
+                "'asset.tar.gz'"
+            };
+            let issues = expect_issues(release_package_with_fields(forgejo, tag, asset));
+            let path = format!("source.{field}");
+            assert_exact_issue(&issues, &path, RELEASE_PATH_MESSAGE);
+        }
     }
 }
 
@@ -537,6 +696,31 @@ fn driver_lifecycle_is_validated() {
     assert_issue(&issues, "lifecycle.shutdown_grace_secs", "greater than 0");
     let message = expect_parse_error(driver_package("\n[lifecycle]\nbogus = 1\n"));
     assert!(message.contains("bogus"), "unexpected message: {message}");
+}
+
+#[test]
+fn driver_lifecycle_ready_path_must_be_an_absolute_http_path() {
+    let package = driver_package("\n[lifecycle]\nready_path = \"/health\"\n").unwrap();
+    assert_eq!(package.lifecycle.ready_path.as_deref(), Some("/health"));
+    let package = driver_package("\n[lifecycle]\nready_path = \"/v1/health?verbose=1\"\n").unwrap();
+    assert_eq!(
+        package.lifecycle.ready_path.as_deref(),
+        Some("/v1/health?verbose=1")
+    );
+    for ready_path in [
+        "@attacker.example/health",
+        "//attacker.example/health",
+        "health",
+        "/a\\b",
+    ] {
+        let tables = format!("\n[lifecycle]\nready_path = '{ready_path}'\n");
+        let issues = expect_issues(driver_package(&tables));
+        assert_exact_issue(&issues, "lifecycle.ready_path", READY_PATH_MESSAGE);
+    }
+    let issues = expect_issues(driver_package(
+        "\n[lifecycle]\nready_path = \"/health\\n\"\n",
+    ));
+    assert_exact_issue(&issues, "lifecycle.ready_path", READY_PATH_MESSAGE);
 }
 
 #[test]

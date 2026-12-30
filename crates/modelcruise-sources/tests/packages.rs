@@ -42,6 +42,10 @@ fn manifest(text: &str) -> PackageManifest {
     parse_toml::<PackageManifest>(text).unwrap()
 }
 
+fn unvalidated_manifest(text: &str) -> PackageManifest {
+    toml::from_str::<PackageManifest>(text).expect("manifest should deserialize")
+}
+
 fn local_package_text(
     name: &str,
     version: &str,
@@ -408,6 +412,64 @@ async fn already_installed_reuses_record_and_reinstalls_corrupt() {
         .unwrap();
     assert!(!fourth.already_installed);
     assert!(fourth.package.entrypoint_path().unwrap().is_file());
+}
+
+#[tokio::test]
+async fn already_installed_reinstalls_when_declared_digest_changes() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let archive_a = tar_gz(&[("bin/engine", b"engine-a".as_slice(), 0o755)]);
+    let archive_b = tar_gz(&[("bin/engine", b"engine-b".as_slice(), 0o755)]);
+    let sha_a = sha256_hex(&archive_a);
+    let sha_b = sha256_hex(&archive_b);
+    let relative_a = "artifacts/engine-a.tar.gz";
+    let relative_b = "artifacts/engine-b.tar.gz";
+    write_file(&registry.join(relative_a), &archive_a);
+    write_file(&registry.join(relative_b), &archive_b);
+    let manifest_a = manifest(&local_package_text(
+        "tiny-engine",
+        "1.0.0",
+        Some("bin/engine"),
+        relative_a,
+        Some(&sha_a),
+    ));
+    let first = install_engine_package(&manifest_a, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!first.already_installed);
+    assert_eq!(first.package.digest, format!("sha256:{sha_a}"));
+    assert_eq!(
+        fs::read_to_string(first.package.entrypoint_path().unwrap()).unwrap(),
+        "engine-a"
+    );
+    let unchanged = install_engine_package(&manifest_a, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(unchanged.already_installed);
+    assert_eq!(unchanged.package.digest, format!("sha256:{sha_a}"));
+
+    let manifest_b = manifest(&local_package_text(
+        "tiny-engine",
+        "1.0.0",
+        Some("bin/engine"),
+        relative_b,
+        Some(&sha_b),
+    ));
+    let changed = install_engine_package(&manifest_b, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(!changed.already_installed);
+    assert_eq!(changed.package.digest, format!("sha256:{sha_b}"));
+    assert_eq!(
+        fs::read_to_string(changed.package.entrypoint_path().unwrap()).unwrap(),
+        "engine-b"
+    );
+    let unchanged_b = install_engine_package(&manifest_b, &registry, &packages)
+        .await
+        .unwrap();
+    assert!(unchanged_b.already_installed);
+    assert_eq!(unchanged_b.package.digest, format!("sha256:{sha_b}"));
 }
 
 #[tokio::test]
@@ -1153,6 +1215,42 @@ async fn zip_relative_and_absolute_escapes_are_rejected() {
 }
 
 #[tokio::test]
+async fn zip_with_too_many_entries_is_rejected() {
+    let temp = tempdir().unwrap();
+    let registry = temp.path().join("registry");
+    let packages = temp.path().join("packages");
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..10_001 {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer
+            .start_file(format!("empty/{index}"), options)
+            .unwrap();
+    }
+    let archive = writer.finish().unwrap().into_inner();
+    let sha = sha256_hex(&archive);
+    let relative = "artifacts/many-entries.zip";
+    write_file(&registry.join(relative), &archive);
+    let package_manifest = manifest(&local_package_text(
+        "tiny-engine",
+        "1.0.0",
+        Some("bin/engine"),
+        relative,
+        Some(&sha),
+    ));
+    let error = install_engine_package(&package_manifest, &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Archive { .. }),
+        "unexpected error: {message}"
+    );
+    assert!(message.contains("limit"), "unexpected message: {message}");
+    assert!(!packages.join("engine/tiny-engine/1.0.0").exists());
+}
+
+#[tokio::test]
 async fn forgejo_release_download_installs_package() {
     let server = MockServer::start().await;
     let archive = tar_gz(&[("bin/tiny-engine", b"downloaded-engine".as_slice(), 0o755)]);
@@ -1174,7 +1272,7 @@ async fn forgejo_release_download_installs_package() {
         "tiny-engine.tar.gz",
         &sha,
     );
-    let package_manifest = manifest(&text);
+    let package_manifest = unvalidated_manifest(&text);
     let result =
         install_engine_package(&package_manifest, &temp.path().join("registry"), &packages)
             .await
@@ -1227,7 +1325,7 @@ async fn forgejo_release_reports_http_and_checksum_errors() {
         "tiny-engine.tar.gz",
         &sha,
     );
-    let error = install_engine_package(&manifest(&text), &registry, &packages)
+    let error = install_engine_package(&unvalidated_manifest(&text), &registry, &packages)
         .await
         .unwrap_err();
     let message = error.to_string();
@@ -1256,7 +1354,7 @@ async fn forgejo_release_reports_http_and_checksum_errors() {
         "tiny-engine.tar.gz",
         &expected,
     );
-    let error = install_engine_package(&manifest(&text), &registry, &packages)
+    let error = install_engine_package(&unvalidated_manifest(&text), &registry, &packages)
         .await
         .unwrap_err();
     match error {
@@ -1272,6 +1370,45 @@ async fn forgejo_release_reports_http_and_checksum_errors() {
         other => panic!("unexpected error: {other:?}"),
     }
     assert!(!packages.join("engine/tiny-engine/1.0.0").exists());
+}
+
+#[tokio::test]
+async fn forgejo_release_rejects_non_https_redirect() {
+    let route = "/example/tiny-engine/releases/download/v1.0.0/tiny-engine.tar.gz";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/redirected.tar.gz"))
+        .mount(&server)
+        .await;
+    let archive = tar_gz(&[("bin/tiny-engine", b"engine".as_slice(), 0o755)]);
+    let sha = sha256_hex(&archive);
+    let temp = tempdir().unwrap();
+    let packages = temp.path().join("packages");
+    let registry = temp.path().join("registry");
+    let expected_url = format!("{}{route}", server.uri());
+    let text = forgejo_package_text(
+        "tiny-engine",
+        "1.0.0",
+        "bin/tiny-engine",
+        &server.uri(),
+        "tiny-engine.tar.gz",
+        &sha,
+    );
+    let error = install_engine_package(&unvalidated_manifest(&text), &registry, &packages)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(&error, PackagesError::Download { url, .. } if url == &expected_url),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("redirect to non-https URL is not allowed"),
+        "unexpected message: {message}"
+    );
+    assert!(!packages.join("engine/tiny-engine/1.0.0").exists());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
