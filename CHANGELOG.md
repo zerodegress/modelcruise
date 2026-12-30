@@ -15,6 +15,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Speech synthesis extension fields**: `POST /v1/audio/speech` accepts large JSON payloads without the default request-body limit and forwards upstream-specific extension fields unchanged, including vendor voice-cloning/voice-design fields and saved custom-voice objects such as `{"id": "voice_example"}`. Voice cloning and voice design still depend on the upstream engine and model.
 
+### Fixed
+
+- **Job cancellation and progress consistency**: Cancelling a generation job now prevents late worker progress from overwriting the cancelled state, keeping persisted job records and SSE snapshots consistent.
+
+### Security
+
+- **Local API request protection**: The HTTP API now rejects requests with a missing, duplicate, or non-loopback `Host` header, a non-`http://`-loopback `Origin`, or a `Sec-Fetch-Site: cross-site` header with `403 Forbidden`, mitigating cross-origin and DNS-rebinding access. Non-browser clients without `Origin` continue to work; API authentication is not yet implemented and `mc serve` remains loopback-only.
+- **Safe job artifact downloads**: Job artifact downloads restrict `Content-Type` to an allowlist of common image, video, and audio types; other stored types (including HTML and SVG) are served as `application/octet-stream` attachments. Artifact responses now include `X-Content-Type-Options: nosniff` and a restrictive `Content-Security-Policy`.
+- **Hardened model and package sources**: Model and package downloads cap redirects and only follow HTTPS targets, package downloads and archive extraction enforce entry, per-entry, and total size limits, and release source URLs plus repository, tag, and asset fields are strictly validated. Installed packages are reused only when their digest matches any declared checksum, and pull rejects a package digest mismatch with `409 Conflict`.
+- **Blob, runtime, and process safety**: Reused model blobs and the primary weight blob loaded for inference are SHA-256 verified, and tampered, symbolic-link, or other non-regular blob entries are rejected. Git sources are restricted to `file`, `git`, `http`, `https`, and `ssh` protocols, readiness paths must be loopback absolute HTTP paths, engine and driver redirects are never followed, and engine/driver processes are fully terminated (including child processes) on unload, failure, or shutdown.
+- **Terminal-safe CLI output**: Human-readable CLI output and streamed chat content replace terminal control characters with `?` to prevent terminal escape injection; `--json` output is unchanged.
+- **Clearer error responses**: Unexpected server errors now return a generic `500` JSON error while details are logged server-side; package install failures return `400` for invalid sources, archives, unsupported package kinds, or missing entrypoints and `502` for download or checksum failures.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

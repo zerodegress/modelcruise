@@ -14,6 +14,7 @@ ModelCruise is a multi-engine local/intranet model runtime written in Rust (`axu
 - **Git registries & offline linting**: Manage Git registry sources (`mc source add/list/update/remove`), load a local registry (`--registry`, `MC_REGISTRY`, or `./registry.toml`), and validate registries offline with `mc source lint`.
 - **Unified model sources & content-addressed blobs**: Pull weights from `hf://`, `ms://`, `https://`, and `file:///` URIs with glob filtering, SHA-256 verification, deduplicated blob storage, and reproducible `model.lock.json` locks.
 - **Explicit engine & external driver packages**: Install, inspect, and remove engine and driver packages (`mc engine`, `mc driver`, `mc package`). Packages and weights are never downloaded implicitly during `load` or inference, and package removal is refused while referenced by a stored `model.lock.json`.
+- **Hardened local API & downloads**: `mc serve` stays loopback-only and rejects cross-origin and DNS-rebinding requests; job artifact downloads use safe content types and headers; model blobs and package archives are verified with capped redirects, download sizes, and archive limits; human-readable CLI and streamed chat output are terminal-safe. API authentication is not implemented yet.
 - **Process group supervision, startup env, & config templates**: Supervise engine and driver processes together with automatic cleanup on unload, crash, or shutdown; configure startup environment variables (`[exec.env]` for engines, `[env]` for drivers) with placeholder substitution; render strict MiniJinja config templates at runtime and pass them via `{config}`.
 - **Idle unloading & concurrency limits**:
   - Optional `[lifecycle] idle_timeout_secs` (positive integer; disabled by default) automatically unloads idle models without interrupting in-flight requests, SSE streams, or active generation jobs, and reloads on the next inference request.
@@ -104,6 +105,8 @@ mc run example-model --prompt "Hello"
 ## CLI Reference
 
 Except for `mc serve` and offline `mc source lint`, all commands communicate with the running server via `MC_SERVER`. Most management, inspection, and lint commands accept `--json` for machine-readable output.
+
+Human-readable output and streamed chat content replace terminal control characters with `?` to prevent terminal escape injection (streamed chat preserves newlines and tabs); `--json` output is unchanged.
 
 ### Registry Sources
 

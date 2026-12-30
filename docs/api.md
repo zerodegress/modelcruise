@@ -30,13 +30,16 @@ Non-streaming errors (including unknown routes) return JSON:
 
 | HTTP Status | Meaning |
 | --- | --- |
-| `400 Bad Request` | Malformed request body/query, invalid TOML, invalid `older_than_secs`, or model does not declare the requested inference task. |
+| `400 Bad Request` | Malformed request body/query, invalid TOML, invalid `older_than_secs`, invalid package source/archive metadata or entrypoint, unsupported package kind, or model does not declare the requested inference task. |
+| `403 Forbidden` | Request rejected by the local `Host`/`Origin`/`Sec-Fetch-Site` guard: `{"error":"forbidden host"}` or `{"error":"forbidden origin"}`. |
 | `404 Not Found` | Resource or route does not exist, or path identifier is invalid. |
-| `409 Conflict` | Resolution failure, missing installed engine/driver, digest mismatch, task/protocol mismatch, duplicate source id, or package still referenced by a model lock. |
+| `409 Conflict` | Resolution failure, missing installed engine/driver, installed package digest mismatch, blob digest mismatch, task/protocol mismatch, duplicate source id, or package still referenced by a model lock. |
 | `429 Too Many Requests` | Model `[lifecycle] max_in_flight` concurrency limit reached. |
-| `502 Bad Gateway` | Upstream remote source (Git/HF/ModelScope/HTTP) or inference engine error. |
+| `502 Bad Gateway` | Upstream remote source (Git/HF/ModelScope/HTTP) error, rejected redirect or non-HTTPS redirect target, package download or checksum failure, or inference engine error (including redirect responses from an engine). |
 | `503 Service Unavailable` | Engine/driver failed to start, timed out waiting for readiness, or crashed. |
-| `500 Internal Server Error` | Unexpected server/filesystem error. |
+| `500 Internal Server Error` | Unexpected server/filesystem error. The response body is the generic `{"error":"internal server error"}`; details are only logged server-side. |
+
+All routes enforce a local-request guard. A request must carry exactly one `Host` header naming `localhost` (case-insensitive) or a loopback IP address (`127.0.0.0/8` or `[::1]`), with an optional numeric port; otherwise it fails with `403` `{"error":"forbidden host"}`. If an `Origin` header is present, it must be an `http://` loopback origin without credentials, path, query, or fragment (for example `http://127.0.0.1:11434` or `http://localhost`); `Sec-Fetch-Site: cross-site` is also rejected. Either fails with `403` `{"error":"forbidden origin"}`. Non-browser clients that omit `Origin` continue to work. This guard mitigates cross-origin and DNS-rebinding access; it is not authentication, and `mc serve` remains loopback-only.
 
 ## Health and Status
 
@@ -75,6 +78,8 @@ All JSON management request bodies reject unknown fields.
 
 `InstalledPackage` fields: `kind`, `name`, `version`, `variant`, `provides`, `protocol`, `wraps`, `entrypoint`, `args`, `env` (omitted when empty), `lifecycle`, `template_target`, `digest`.
 
+Package installation errors map as follows: invalid `[source]` definitions, archive extraction or size-limit failures, missing entrypoints, and unsupported package kinds return `400 Bad Request`; download failures (including rejected redirects and download size limits) and checksum mismatches return `502 Bad Gateway`; other package failures return `500 Internal Server Error`. Installing an engine or driver reuses an existing installation only when its recorded digest matches the manifest's declared `sha256` (when present) and its other installed metadata matches; otherwise it downloads and reinstalls the package (`already_installed: false`).
+
 ### Models and Running Processes
 
 | Method & Path | Body / Query | Response |
@@ -91,6 +96,8 @@ All JSON management request bodies reject unknown fields.
 
 - `ModelSummary` fields: `name`, `engine`, `engine_version`, `variant`, `package`, `package_version`.
 - `ProcessSummary` fields: `name`, `pid`, `port`, `engine`, `engine_version`, `variant`, `package`, `package_version`, and optional `driver` (`{"name", "version", "pid", "port"}`).
+
+Normal (non-dry-run) `POST /api/v1/models/pull` verifies that the resolved engine package (and driver package, if required) is installed and that its digest matches the manifest's declared `sha256`; a digest mismatch fails with `409 Conflict` before downloading or writing model state. Dry-run reports such a package as not installed.
 
 #### Pull NDJSON Events
 
@@ -337,7 +344,9 @@ Job records are persisted atomically under `$MC_HOME/jobs/<id>/job.json` and art
 | `GET /v1/jobs/{id}` | `200` Job JSON, or `404` when the job does not exist. |
 | `GET /v1/jobs/{id}/events` | `200` `text/event-stream` with Job JSON snapshots until the job reaches a terminal status. |
 | `POST /v1/jobs/{id}/cancel` | Requests cancellation and returns `200` Job JSON. Cancelling an already terminal job is idempotent and returns its current record. |
-| `GET /v1/jobs/{id}/files/{index}` | Returns the raw artifact bytes with its `Content-Type` and `Content-Disposition: inline; filename="<sanitized>"`; `404` for an unknown job or file index. |
+| `GET /v1/jobs/{id}/files/{index}` | Returns the raw artifact bytes; `404` for an unknown job or file index. Successful responses include `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`. |
+
+Artifact download responses normalize `Content-Type` to the bare lowercase media type. The allowlist is `image/png`, `image/jpeg`, `image/webp`, `image/gif`, `image/bmp`, `video/mp4`, `video/webm`, `video/quicktime`, `video/x-matroska`, `video/x-msvideo`, `audio/mpeg`, `audio/wav`, and `audio/ogg`; allowlisted types (with or without parameters in the stored type) are served with `Content-Disposition: inline; filename="<sanitized>"`. Every other stored type, such as `text/html` or `image/svg+xml`, is served as `application/octet-stream` with `Content-Disposition: attachment; filename="<sanitized>"`. The stored job file `content_type` metadata remains the upstream-derived value; only the download response is normalized. Every artifact download response (`200`) carries `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
 
 #### Job SSE Events
 
@@ -356,7 +365,7 @@ Intermediate updates may be coalesced for a slow consumer, but the stream always
 
 #### Cancellation
 
-`POST /v1/jobs/{id}/cancel` marks an active job `cancelled`, records `finished_at`, signals the worker to stop polling, and attempts to cancel the upstream job. The worker does not overwrite a cancelled job if it finishes later. Upstream cancellation is best effort. For ComfyUI, the server calls `POST /queue` with `{"delete":[prompt_id]}` and `POST /interrupt` with `{"prompt_id": prompt_id}` (an error is reported only when both requests fail at the network level). For sd.cpp, the server calls `POST /sdcpp/v1/jobs/{id}/cancel` with no request body; failures do not revert the cancelled Job.
+`POST /v1/jobs/{id}/cancel` marks an active job `cancelled`, records `finished_at`, signals the worker to stop polling, and attempts to cancel the upstream job. Terminal states are final: late worker progress updates are ignored, and persisted job records and SSE snapshots remain consistent with the terminal state. Upstream cancellation is best effort. For ComfyUI, the server calls `POST /queue` with `{"delete":[prompt_id]}` and `POST /interrupt` with `{"prompt_id": prompt_id}` (an error is reported only when both requests fail at the network level). For sd.cpp, the server calls `POST /sdcpp/v1/jobs/{id}/cancel` with no request body; failures do not revert the cancelled Job.
 
 ### ComfyUI Upstream Workflow
 

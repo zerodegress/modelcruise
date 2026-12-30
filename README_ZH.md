@@ -14,6 +14,7 @@ ModelCruise 是用 Rust（`axum`、`tokio`、`clap`）编写的本地/内网多�
 - **Git registry 与离线 Lint**：管理 Git registry 源（`mc source add/list/update/remove`），支持本地 registry（`--registry`、`MC_REGISTRY` 或当前目录下的 `./registry.toml`），并可通过 `mc source lint` 进行离线校验。
 - **统一模型源与内容寻址存储**：支持从 `hf://`、`ms://`、`https://` 和 `file:///` URI 拉取权重，提供 glob 文件过滤、SHA-256 校验、去重 blob 存储与可复现的 `model.lock.json` 锁定。
 - **显式引擎与外部 Driver 包管理**：通过 `mc engine`、`mc driver`、`mc package` 安装、查看和删除包。`load` 和推理请求不会隐式联网下载包或模型权重；当已保存的 `model.lock.json` 引用某个包时，拒绝删除该包。
+- **本地 API 与下载加固**：`mc serve` 仍仅绑定回环地址并拦截跨源与 DNS 重绑定请求；作业产物下载使用安全的响应类型与响应头；模型 blob 与包归档经过完整性校验，并限制重定向、下载大小与归档规模；人类可读的 CLI 与流式对话输出已做终端转义防护。API 鉴权尚未实现。
 - **进程组监督、启动环境变量与配置模板**：将引擎与 driver 作为进程组统一监督，在卸载、崩溃或服务关闭时一并清理；支持通过 `[exec.env]`（引擎）与 `[env]`（driver）配置启动环境变量及占位符替换；运行时渲染严格的 MiniJinja 配置模板并通过 `{config}` 占位符传给命令。
 - **闲置卸载与并发限制**：
   - 引擎可选配置 `[lifecycle] idle_timeout_secs`（正整数秒；默认禁用），自动卸载闲置模型且不中断在途请求、SSE 流式响应或活跃生成作业；下一次推理请求到来时自动重新加载。
@@ -104,6 +105,8 @@ mc run example-model --prompt "Hello"
 ## CLI 参考
 
 除 `mc serve` 与离线 `mc source lint` 外，所有命令均通过 `MC_SERVER` 与运行中的服务进行 HTTP 通信。大多数管理、查询与 lint 命令均支持 `--json` 输出结构化 JSON。
+
+人类可读输出与流式对话内容会将终端控制字符替换为 `?`，以防止终端转义注入（流式对话保留换行与制表符）；`--json` 输出保持不变。
 
 ### Registry 源
 

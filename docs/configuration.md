@@ -128,6 +128,7 @@ min_vram = "4GiB"
   - `https://<url>`: direct file download. Optional `sha256`; `revision`, `include`, and `exclude` are not allowed.
   - `file:///<path>`: local regular file. Optional `sha256`; `revision`, `include`, and `exclude` are not allowed.
   - Glob filtering (`hf://` and `ms://`): when `include` is non-empty, a file must match at least one `include` pattern; any file matching an `exclude` pattern is skipped; at least one file must match or pull fails.
+- HTTP model fetches (`hf://`, `ms://`, and `https://`) follow at most five redirects and only to `https://` targets; a rejected redirect fails the operation (HTTP `502` for pull). Existing content-addressed blobs are SHA-256 verified before reuse, and a mismatch fails the pull.
 - `[defaults]` (optional): `temperature` (`>= 0`, finite), `top_p` (`0..=1`), `top_k` (`> 0`), `repeat_penalty` (`>= 0`), `max_tokens` (`> 0`), `stop` (non-blank strings).
 - `[prompt]` (optional): `system`, `template_file`.
 - `[resources]` (optional): `gpu` (`auto` | `required` | `off`), `min_vram`.
@@ -214,7 +215,7 @@ min_vram = "4GiB"
   - `values` (required for `enum`, disallowed otherwise): non-empty unique non-blank strings.
   - `flag` (optional): CLI flag emitted before the value in lexicographical parameter-name order. For `boolean`, `flag` is emitted alone when `true` and omitted when `false`. For `list`, items must be strings or integers and `flag` is emitted once per item. Parameters without `flag` are still type-checked and available via `[engine.config]` in templates.
 - `[lifecycle]` (all optional; numeric fields must be positive integers):
-  - `ready_path`: HTTP `GET` path polled until `2xx` (when omitted, TCP connect readiness on the engine port is used).
+  - `ready_path`: HTTP `GET` path polled until a `2xx` response (when omitted, TCP connect readiness on the engine port is used). It must be an absolute HTTP path starting with a single `/` (for example `/health` or `/v1/health?verbose=1`), without backslashes or control characters; values such as `@host/path`, `//host/path`, and `health` are validation errors. At runtime the probe URL must target `127.0.0.1:<port>` with no credentials; redirects are not followed and a `3xx` response is treated as not ready.
   - `ready_timeout_secs`: defaults to `60`.
   - `shutdown_grace_secs`: defaults to `10`.
   - `max_in_flight`: per-model concurrency limit shared across all inference tasks, including generation jobs.
@@ -283,7 +284,7 @@ sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
 - Required for driver packages: `protocol`, non-empty `[[wraps]]` (unique `engine` entries, where `version` is a requirement parsed using the wrapped engine's `version_scheme`), and `[source]`.
-- Optional for driver packages: `entrypoint` (required at install time), `args`, `env` (startup environment variables overlaying the server environment; keys must match `^[A-Za-z_][A-Za-z0-9_]*$`, values may be empty, must not contain NUL bytes, and support driver `{...}` placeholders), `[lifecycle]` (`ready_path`, `ready_timeout_secs`, `shutdown_grace_secs`), `[template]` (relative to `packages/driver/<name>/`), `[requires]`.
+- Optional for driver packages: `entrypoint` (required at install time), `args`, `env` (startup environment variables overlaying the server environment; keys must match `^[A-Za-z_][A-Za-z0-9_]*$`, values may be empty, must not contain NUL bytes, and support driver `{...}` placeholders), `[lifecycle]` (`ready_path` with the same absolute HTTP path validation as engine `[lifecycle]`, `ready_timeout_secs`, `shutdown_grace_secs`), `[template]` (relative to `packages/driver/<name>/`), `[requires]`.
 - Disallowed on driver packages: `variant`, `provides`.
 
 ### Common Package Metadata (`[requires]`)
@@ -294,12 +295,15 @@ sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 | `source.kind` | Required fields | Optional fields | Download / Resolution |
 | --- | --- | --- | --- |
-| `github-release` | `repo` (`owner/name`), `tag`, `asset`, `sha256` | — | `https://github.com/<repo>/releases/download/<tag>/<asset>` |
-| `forgejo-release` | `server`, `repo` (`owner/name`), `tag`, `asset`, `sha256` | — | `<server>/<repo>/releases/download/<tag>/<asset>` |
+| `github-release` | `repo` (`owner/name`), `tag`, `asset`, `sha256` | — | `https://github.com/<repo>/releases/download/<tag>/<asset>` (constructed from validated path segments) |
+| `forgejo-release` | `server` (absolute `https://` URL without credentials, query, or fragment), `repo` (`owner/name`), `tag`, `asset`, `sha256` | — | `<server>/<repo>/releases/download/<tag>/<asset>` (constructed from validated path segments) |
 | `https` | `url` (must start with `https://`), `sha256` | — | Direct `GET <url>` |
 | `local` | `path` (safe relative path inside the registry root) | `sha256` | Resolved relative to `<registry-root>` |
 
+- For `github-release` and `forgejo-release`: `repo` must be exactly `owner/name` (two non-empty segments, neither `.` nor `..`, without whitespace, control characters, `?`, `#`, `@`, or backslashes); `tag` and `asset` are slash-separated path segment lists where every segment is non-empty and not `.` or `..`, without `?`, `#`, backslashes, or control characters. For `forgejo-release`, `server` must be an absolute `https://` URL without credentials, query, or fragment (a port and base path are allowed). Release download URLs are constructed segment-wise from these validated fields.
 Supported archive formats: `.zip`, `.tar`, `.tar.gz`/`.tgz`, and `.tar.zst`/`.tzst`. Archive extraction rejects path traversal and symlinks/hard links escaping the extraction root.
+- Package downloads follow at most five redirects, only to `https://` targets, and are capped at 4 GiB (both declared `Content-Length` and streamed bytes). Archive extraction allows at most 10,000 entries, 2 GiB per entry, and 4 GiB total uncompressed data; archives exceeding these limits are rejected. Rejected redirects during package download are reported as HTTP `502`.
+- An installed package is reused only when its recorded metadata matches the manifest and its digest matches the declared `sha256` (when present); otherwise installation downloads and reinstalls the package. During normal `mc pull` / `POST /api/v1/models/pull`, an installed engine or driver package whose digest differs from the manifest's declared `sha256` fails preflight with `409 Conflict`; reinstall it with `mc engine install` or `mc driver install`.
 
 ## Package Resolution Order
 
