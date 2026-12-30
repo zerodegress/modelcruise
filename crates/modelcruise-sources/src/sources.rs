@@ -359,6 +359,7 @@ async fn clone_into(entry: &SourceEntry, staging: &Path) -> Result<(), SourcesEr
 fn git_command() -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
+    command.env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh");
     command
 }
 
@@ -433,5 +434,28 @@ fn remove_path(path: &Path) -> Result<(), String> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("failed to access {}: {error}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::git_command;
+
+    #[test]
+    fn git_command_restricts_allowed_protocols() {
+        let command = git_command();
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        let allowed = envs
+            .iter()
+            .find(|(key, _)| *key == OsStr::new("GIT_ALLOW_PROTOCOL"))
+            .and_then(|(_, value)| *value);
+        assert_eq!(allowed, Some(OsStr::new("file:git:http:https:ssh")));
+        let prompt = envs
+            .iter()
+            .find(|(key, _)| *key == OsStr::new("GIT_TERMINAL_PROMPT"))
+            .and_then(|(_, value)| *value);
+        assert_eq!(prompt, Some(OsStr::new("0")));
     }
 }

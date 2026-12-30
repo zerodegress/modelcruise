@@ -422,3 +422,25 @@ async fn update_source_rejects_option_like_ref_from_file() {
     );
     assert!(message.contains("ref"), "unexpected message: {message}");
 }
+
+#[tokio::test]
+async fn add_source_rejects_ext_remote_helper() {
+    let (temp, store) = test_store();
+    let marker = temp.path().join("ext-marker");
+    let remote = format!("ext::sh -c 'touch {}'", marker.display());
+    let error = add_source(&store, entry("ext-source", &remote))
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(
+            &error,
+            SourcesError::Git { .. } | SourcesError::Invalid { .. }
+        ),
+        "unexpected error: {message}"
+    );
+    assert!(!marker.exists(), "remote helper created marker");
+    assert!(!store.sources_dir().join("ext-source").exists());
+    assert!(entry_names(store.sources_dir()).is_empty());
+    assert!(read_sources(&store).unwrap().sources.is_empty());
+}
