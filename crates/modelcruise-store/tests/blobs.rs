@@ -122,7 +122,7 @@ fn put_bytes_stores_empty_and_nonempty_and_deduplicates() {
 }
 
 #[test]
-fn put_bytes_reuses_existing_target_with_actual_size() {
+fn put_bytes_rejects_existing_target_with_wrong_content() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("blobs");
     let blobs = BlobStore::open(root.clone()).unwrap();
@@ -132,10 +132,42 @@ fn put_bytes_reuses_existing_target_with_actual_size() {
     let existing = b"preexisting-blob-of-different-length";
     fs::write(&target, existing).unwrap();
 
-    let meta = blobs.put_bytes(content).unwrap();
-    assert_eq!(meta.sha256, sha256);
-    assert_eq!(meta.size, existing.len() as u64);
+    let error = blobs.put_bytes(content).unwrap_err();
+    match error {
+        StoreError::DigestMismatch {
+            path,
+            expected,
+            actual,
+        } => {
+            assert_eq!(path, target);
+            assert_eq!(expected, sha256);
+            assert_eq!(actual, sha256_hex(existing));
+        }
+        other => panic!("expected digest mismatch, got {other:?}"),
+    }
     assert_eq!(fs::read(&target).unwrap(), existing);
+    assert_eq!(entries(&root.join("sha256")), vec![sha256]);
+}
+
+#[test]
+fn put_bytes_accepts_existing_target_with_matching_content() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("blobs");
+    let blobs = BlobStore::open(root.clone()).unwrap();
+    let content = b"hello";
+    let sha256 = sha256_hex(content);
+    let target = blobs.path_for(&sha256);
+    fs::write(&target, content).unwrap();
+
+    let meta = blobs.put_bytes(content).unwrap();
+    assert_eq!(
+        meta,
+        BlobMeta {
+            sha256: sha256.clone(),
+            size: content.len() as u64,
+        }
+    );
+    assert_eq!(fs::read(&target).unwrap(), content);
     assert_eq!(entries(&root.join("sha256")), vec![sha256]);
 }
 
@@ -208,7 +240,7 @@ fn put_file_missing_or_directory_source_fails_without_temp_files() {
 }
 
 #[test]
-fn put_bytes_fails_when_target_is_directory_and_leaves_no_temp_files() {
+fn put_bytes_rejects_existing_directory_target_and_leaves_no_temp_files() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("blobs");
     let blobs = BlobStore::open(root.clone()).unwrap();
@@ -217,9 +249,23 @@ fn put_bytes_fails_when_target_is_directory_and_leaves_no_temp_files() {
     let target = blobs.path_for(&sha256);
     fs::create_dir(&target).unwrap();
 
-    let error = blobs.put_bytes(content).unwrap_err();
-    assert!(matches!(error, StoreError::WriteFile { .. }));
-    assert!(!error.to_string().is_empty());
+    for error in [
+        blobs.verify(&sha256).unwrap_err(),
+        blobs.put_bytes(content).unwrap_err(),
+    ] {
+        match error {
+            StoreError::DigestMismatch {
+                path,
+                expected,
+                actual,
+            } => {
+                assert_eq!(path, target);
+                assert_eq!(expected, sha256);
+                assert_eq!(actual, "not a regular file");
+            }
+            other => panic!("expected digest mismatch, got {other:?}"),
+        }
+    }
     assert!(target.is_dir());
     assert_eq!(entries(&root.join("sha256")), vec![sha256]);
 }
@@ -263,4 +309,145 @@ fn contains_and_size_of_handle_valid_invalid_and_missing() {
     fs::create_dir(blobs.path_for(&directory_hash)).unwrap();
     assert!(!blobs.contains(&directory_hash));
     assert_eq!(blobs.size_of(&directory_hash), None);
+}
+
+#[test]
+fn put_file_rejects_existing_target_with_wrong_content() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("blobs");
+    let blobs = BlobStore::open(root.clone()).unwrap();
+    let source_dir = temp.path().join("weights");
+    fs::create_dir_all(&source_dir).unwrap();
+    let source_path = source_dir.join("model-q4.gguf");
+    let content = b"hello";
+    fs::write(&source_path, content).unwrap();
+    let sha256 = sha256_hex(content);
+    let target = blobs.path_for(&sha256);
+    let existing = b"preexisting-blob-of-different-length";
+    fs::write(&target, existing).unwrap();
+
+    let error = blobs.put_file(&source_path).unwrap_err();
+    match error {
+        StoreError::DigestMismatch {
+            path,
+            expected,
+            actual,
+        } => {
+            assert_eq!(path, target);
+            assert_eq!(expected, sha256);
+            assert_eq!(actual, sha256_hex(existing));
+        }
+        other => panic!("expected digest mismatch, got {other:?}"),
+    }
+    assert_eq!(fs::read(&target).unwrap(), existing);
+    assert_eq!(entries(&root.join("sha256")), vec![sha256]);
+    assert_eq!(fs::read(&source_path).unwrap(), content);
+}
+
+#[test]
+fn verify_returns_meta_for_matching_regular_file() {
+    let temp = tempdir().unwrap();
+    let blobs = BlobStore::open(temp.path().join("blobs")).unwrap();
+    let meta = blobs.put_bytes(b"hello").unwrap();
+    assert_eq!(blobs.verify(&meta.sha256).unwrap(), Some(meta.clone()));
+    assert_eq!(blobs.size_of(&meta.sha256), Some(5));
+    assert!(blobs.contains(&meta.sha256));
+    let other = sha256_hex(b"hello world");
+    assert_eq!(blobs.verify(&other).unwrap(), None);
+}
+
+#[test]
+fn verify_returns_none_for_invalid_digest_and_missing_blob() {
+    let temp = tempdir().unwrap();
+    let blobs = BlobStore::open(temp.path().join("blobs")).unwrap();
+    let invalid = vec![
+        String::new(),
+        "abc".to_string(),
+        "0".repeat(63),
+        "0".repeat(65),
+        "A".repeat(64),
+        "../escape".to_string(),
+    ];
+    for value in &invalid {
+        assert_eq!(blobs.verify(value).unwrap(), None);
+    }
+    let missing = "a".repeat(64);
+    assert_eq!(blobs.verify(&missing).unwrap(), None);
+    assert_eq!(blobs.size_of(&missing), None);
+    assert!(!blobs.contains(&missing));
+}
+
+#[test]
+fn verify_reports_mismatch_with_actual_hash() {
+    let temp = tempdir().unwrap();
+    let blobs = BlobStore::open(temp.path().join("blobs")).unwrap();
+    let expected = sha256_hex(b"expected-content");
+    let actual_content = b"tampered-content";
+    let target = blobs.path_for(&expected);
+    fs::write(&target, actual_content).unwrap();
+
+    let error = blobs.verify(&expected).unwrap_err();
+    let message = error.to_string();
+    match error {
+        StoreError::DigestMismatch {
+            path,
+            expected: expected_field,
+            actual,
+        } => {
+            assert_eq!(path, target);
+            assert_eq!(expected_field, expected);
+            assert_eq!(actual, sha256_hex(actual_content));
+        }
+        other => panic!("expected digest mismatch, got {other:?}"),
+    }
+    assert_eq!(
+        message,
+        format!(
+            "blob {} does not match expected sha256 {} (actual {})",
+            target.display(),
+            expected,
+            sha256_hex(actual_content)
+        )
+    );
+    assert_eq!(fs::read(&target).unwrap(), actual_content);
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_and_size_of_reject_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().unwrap();
+    let blobs = BlobStore::open(temp.path().join("blobs")).unwrap();
+    let content = b"hello";
+    let sha256 = sha256_hex(content);
+    let source = temp.path().join("source.bin");
+    fs::write(&source, content).unwrap();
+    let target = blobs.path_for(&sha256);
+    symlink(&source, &target).unwrap();
+
+    assert_eq!(blobs.size_of(&sha256), None);
+    assert!(!blobs.contains(&sha256));
+    let error = blobs.verify(&sha256).unwrap_err();
+    let message = error.to_string();
+    match error {
+        StoreError::DigestMismatch {
+            path,
+            expected,
+            actual,
+        } => {
+            assert_eq!(path, target);
+            assert_eq!(expected, sha256);
+            assert_eq!(actual, "not a regular file");
+        }
+        other => panic!("expected digest mismatch, got {other:?}"),
+    }
+    assert!(message.contains("not a regular file"));
+    assert_eq!(fs::read(&target).unwrap(), content);
+    assert!(
+        fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }

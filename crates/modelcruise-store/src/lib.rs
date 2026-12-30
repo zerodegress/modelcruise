@@ -27,6 +27,12 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
+    #[error("blob {path} does not match expected sha256 {expected} (actual {actual})")]
+    DigestMismatch {
+        path: PathBuf,
+        expected: String,
+        actual: String,
+    },
     #[error("store root {path} is not a directory")]
     NotADirectory { path: PathBuf },
     #[error("default home directory could not be determined")]
@@ -170,8 +176,43 @@ impl BlobStore {
         if !is_sha256_hex(sha256) {
             return None;
         }
-        let metadata = self.path_for(sha256).metadata().ok()?;
+        let metadata = fs::symlink_metadata(self.path_for(sha256)).ok()?;
         metadata.is_file().then_some(metadata.len())
+    }
+
+    pub fn verify(&self, sha256: &str) -> Result<Option<BlobMeta>, StoreError> {
+        if !is_sha256_hex(sha256) {
+            return Ok(None);
+        }
+        let path = self.path_for(sha256);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(read_error(&path, error)),
+        };
+        if !metadata.is_file() {
+            return Err(digest_mismatch(&path, sha256, "not a regular file"));
+        }
+        let mut file = fs::File::open(&path).map_err(|error| read_error(&path, error))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; BLOB_CHUNK_SIZE];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| read_error(&path, error))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        let actual = hex::encode(hasher.finalize());
+        if actual != sha256 {
+            return Err(digest_mismatch(&path, sha256, actual));
+        }
+        Ok(Some(BlobMeta {
+            sha256: sha256.to_string(),
+            size: metadata.len(),
+        }))
     }
 
     pub fn put_bytes(&self, bytes: &[u8]) -> Result<BlobMeta, StoreError> {
@@ -241,14 +282,17 @@ impl BlobStore {
             Err(error) => {
                 let tempfile::PersistError { error, file } = error;
                 drop(file);
-                if error.kind() == std::io::ErrorKind::AlreadyExists
-                    && let Ok(metadata) = fs::metadata(&target)
-                    && metadata.is_file()
-                {
-                    return Ok(BlobMeta {
-                        sha256,
-                        size: metadata.len(),
-                    });
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    return match self.verify(&sha256)? {
+                        Some(meta) => Ok(meta),
+                        None => Err(write_error(
+                            &target,
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "missing blob target",
+                            ),
+                        )),
+                    };
                 }
                 Err(write_error(&target, error))
             }
@@ -315,6 +359,14 @@ fn read_error(path: &Path, source: std::io::Error) -> StoreError {
     StoreError::ReadFile {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+fn digest_mismatch(path: &Path, expected: &str, actual: impl Into<String>) -> StoreError {
+    StoreError::DigestMismatch {
+        path: path.to_path_buf(),
+        expected: expected.to_string(),
+        actual: actual.into(),
     }
 }
 
