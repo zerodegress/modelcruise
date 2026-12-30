@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use modelcruise_core::lock::LockedFile;
 use modelcruise_core::model::ModelSource;
-use modelcruise_store::{BlobMeta, BlobStore};
+use modelcruise_store::{BlobMeta, BlobStore, StoreError};
 use reqwest::Url;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,7 @@ impl ModelSourceClient {
     pub fn new(endpoints: SourceEndpoints) -> Result<Self, SourceError> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("modelcruise/", env!("CARGO_PKG_VERSION")))
+            .redirect(redirect_policy())
             .build()
             .map_err(|error| SourceError::Client(error.to_string()))?;
         Ok(Self {
@@ -151,26 +152,38 @@ impl ModelSourceClient {
                 },
             )
             .await?;
-            if let Some(sha256) = expected.as_deref()
-                && blobs.contains(sha256)
-            {
-                let size = blobs.size_of(sha256).or(file.size).unwrap_or(0);
-                send_event(
-                    events,
-                    FetchEvent::FileDone {
-                        path: file.path.clone(),
-                        sha256: sha256.to_string(),
-                        size,
-                        reused: true,
-                    },
-                )
-                .await?;
-                locked.push(LockedFile {
-                    path: file.path.clone(),
-                    digest: format!("sha256:{sha256}"),
-                    size,
-                });
-                continue;
+            if let Some(sha256) = expected.as_deref() {
+                match blobs.verify(sha256) {
+                    Ok(Some(meta)) => {
+                        send_event(
+                            events,
+                            FetchEvent::FileDone {
+                                path: file.path.clone(),
+                                sha256: sha256.to_string(),
+                                size: meta.size,
+                                reused: true,
+                            },
+                        )
+                        .await?;
+                        locked.push(LockedFile {
+                            path: file.path.clone(),
+                            digest: format!("sha256:{sha256}"),
+                            size: meta.size,
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(StoreError::DigestMismatch {
+                        expected, actual, ..
+                    }) => {
+                        return Err(SourceError::ChecksumMismatch {
+                            path: file.path.clone(),
+                            expected,
+                            actual,
+                        });
+                    }
+                    Err(error) => return Err(SourceError::Store(error)),
+                }
             }
             let meta = match &parsed {
                 ParsedSource::HuggingFace(repo) => {
@@ -528,14 +541,7 @@ impl ModelSourceClient {
             .get(url)
             .send()
             .await
-            .map_err(|error| SourceError::Http {
-                url: error
-                    .url()
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| url_text.clone()),
-                status: error.status().map(|status| status.as_u16()),
-                message: error.to_string(),
-            })?;
+            .map_err(|error| reqwest_http_error(&url_text, error))?;
         let status = response.status();
         if !status.is_success() {
             return Err(SourceError::Http {
@@ -692,6 +698,41 @@ async fn send_event(
         .send(event)
         .await
         .map_err(|_| SourceError::ProgressClosed)
+}
+
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects")
+        } else if attempt.url().scheme() == "https" {
+            attempt.follow()
+        } else {
+            attempt.error("redirect to non-https URL is not allowed")
+        }
+    })
+}
+
+fn reqwest_http_error(url: &str, error: reqwest::Error) -> SourceError {
+    let message = if error.is_redirect() {
+        let mut message = error.to_string();
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        message
+    } else {
+        error.to_string()
+    };
+    SourceError::Http {
+        url: error
+            .url()
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| url.to_string()),
+        status: error.status().map(|status| status.as_u16()),
+        message,
+    }
 }
 
 #[derive(Debug)]

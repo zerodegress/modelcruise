@@ -23,6 +23,8 @@ const LAST_CONTENT: &[u8] = b"z-last-payload";
 const LAST_SHA: &str = "98fba251be371ba2ff3c3b323fdccf38ebe9d9828cdb2ed234b0826b56a449b7";
 const FALLBACK_CONTENT: &[u8] = b"fallback-payload";
 const FALLBACK_SHA: &str = "1886911a8d3d32b47493cb3a779850f6a584ff7b47afb36f04f458dac85f0380";
+const CORRUPT_CONTENT: &[u8] = b"corrupt-blob-bytes";
+const CORRUPT_SHA: &str = "9bb48b2961d9edceb46f750b1a5e30d56d51e7b05a7c1033af71edb573016358";
 
 fn source(uri: impl Into<String>) -> ModelSource {
     ModelSource {
@@ -431,6 +433,53 @@ async fn https_fetch_reuses_existing_blob_without_request() {
 }
 
 #[tokio::test]
+async fn https_fetch_rejects_corrupt_existing_blob_without_request() {
+    let server = MockServer::start().await;
+    mount_no_requests(&server).await;
+    let base = server.uri().replacen("http://", "https://", 1);
+    let temp = tempdir().unwrap();
+    let blobs = BlobStore::open(temp.path().join("blobs")).unwrap();
+    let corrupt_path = blobs.path_for(HTTPS_SHA);
+    fs::write(&corrupt_path, CORRUPT_CONTENT).unwrap();
+    let client = ModelSourceClient::new(SourceEndpoints::default()).unwrap();
+
+    let mut https = source(format!("{base}/files/model-q4.gguf"));
+    https.sha256 = Some(HTTPS_SHA.to_string());
+    let plan = client.resolve(&https).await.unwrap();
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let error = client.fetch(&https, &plan, &blobs, &tx).await.unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("model-q4.gguf"));
+    assert!(message.contains(HTTPS_SHA));
+    assert!(message.contains(CORRUPT_SHA));
+    match error {
+        SourceError::ChecksumMismatch {
+            path,
+            expected,
+            actual,
+        } => {
+            assert_eq!(path, "model-q4.gguf");
+            assert_eq!(expected, HTTPS_SHA);
+            assert_eq!(actual, CORRUPT_SHA);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let events = collect_events(&mut rx);
+    assert_eq!(
+        events,
+        vec![FetchEvent::FileStart {
+            path: "model-q4.gguf".to_string(),
+            size: None,
+            sha256: Some(HTTPS_SHA.to_string()),
+        }]
+    );
+    assert_eq!(fs::read(&corrupt_path).unwrap(), CORRUPT_CONTENT);
+    assert!(server.received_requests().await.unwrap().is_empty());
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn https_fetch_surfaces_transport_error_with_url() {
     let server = MockServer::start().await;
     let base = server.uri().replacen("http://", "https://", 1);
@@ -818,6 +867,126 @@ async fn hf_fetch_reuses_existing_blob_without_download() {
         "/api/models/example/tiny-chat/revision/main"
     );
     server.verify().await;
+}
+
+#[tokio::test]
+async fn hf_fetch_rejects_corrupt_existing_blob_without_request() {
+    let server = MockServer::start().await;
+    mount_no_requests(&server).await;
+    let temp = tempdir().unwrap();
+    let blobs = BlobStore::open(temp.path().join("blobs")).unwrap();
+    let corrupt_path = blobs.path_for(FIRST_SHA);
+    fs::write(&corrupt_path, CORRUPT_CONTENT).unwrap();
+    let client = client_for(&server);
+    let hf = filtered(source("hf://example/tiny-chat"), &["*.gguf"], &[]);
+    let plan = ModelPlan {
+        revision: Some(HF_COMMIT.to_string()),
+        files: vec![ModelFile {
+            path: "a-first.gguf".to_string(),
+            size: Some(FIRST_CONTENT.len() as u64),
+            sha256: Some(FIRST_SHA.to_string()),
+            revision: Some(HF_COMMIT.to_string()),
+        }],
+    };
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let error = client.fetch(&hf, &plan, &blobs, &tx).await.unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("a-first.gguf"));
+    assert!(message.contains(FIRST_SHA));
+    assert!(message.contains(CORRUPT_SHA));
+    match error {
+        SourceError::ChecksumMismatch {
+            path,
+            expected,
+            actual,
+        } => {
+            assert_eq!(path, "a-first.gguf");
+            assert_eq!(expected, FIRST_SHA);
+            assert_eq!(actual, CORRUPT_SHA);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let events = collect_events(&mut rx);
+    assert_eq!(
+        events,
+        vec![FetchEvent::FileStart {
+            path: "a-first.gguf".to_string(),
+            size: Some(FIRST_CONTENT.len() as u64),
+            sha256: Some(FIRST_SHA.to_string()),
+        }]
+    );
+    assert_eq!(fs::read(&corrupt_path).unwrap(), CORRUPT_CONTENT);
+    assert!(server.received_requests().await.unwrap().is_empty());
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn hf_fetch_rejects_redirect_to_non_https_url() {
+    let server_a = MockServer::start().await;
+    let server_b = MockServer::start().await;
+    mount_no_requests(&server_b).await;
+    mount_json(
+        &server_a,
+        "/api/models/example/tiny-chat/revision/main",
+        serde_json::json!({
+            "sha": HF_COMMIT,
+            "siblings": [
+                {"rfilename": "a-first.gguf", "size": FIRST_CONTENT.len(), "lfs": {"sha256": FIRST_SHA}}
+            ]
+        }),
+    )
+    .await;
+    let route = format!("/example/tiny-chat/resolve/{HF_COMMIT}/a-first.gguf");
+    let redirect_target = format!("{}/redirected.gguf", server_b.uri());
+    Mock::given(method("GET"))
+        .and(path(route.as_str()))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("Location", redirect_target.as_str()),
+        )
+        .mount(&server_a)
+        .await;
+    let client = client_for(&server_a);
+    let hf = filtered(source("hf://example/tiny-chat"), &["*.gguf"], &[]);
+    let plan = client.resolve(&hf).await.unwrap();
+    let temp = tempdir().unwrap();
+    let blobs = BlobStore::open(temp.path().join("blobs")).unwrap();
+    let (tx, mut rx) = mpsc::channel(64);
+    let error = client.fetch(&hf, &plan, &blobs, &tx).await.unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("redirect"),
+        "unexpected message: {message}"
+    );
+    assert!(
+        message.contains("non-https"),
+        "unexpected message: {message}"
+    );
+    match error {
+        SourceError::Http {
+            url,
+            status,
+            message,
+        } => {
+            assert_eq!(status, None);
+            assert!(url.contains(route.as_str()), "unexpected url: {url}");
+            assert!(
+                message.contains("redirect"),
+                "unexpected message: {message}"
+            );
+            assert!(
+                message.contains("non-https"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let events = collect_events(&mut rx);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0], FetchEvent::FileStart { path, .. } if path == "a-first.gguf"));
+    assert_eq!(server_a.received_requests().await.unwrap().len(), 2);
+    assert!(server_b.received_requests().await.unwrap().is_empty());
+    server_b.verify().await;
 }
 
 #[tokio::test]
