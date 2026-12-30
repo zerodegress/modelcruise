@@ -1,5 +1,6 @@
 use modelcruise_core::package::{PackageKind, PackageManifest};
 use modelcruise_core::resolver::{ResolveRequest, resolve};
+use modelcruise_sources::packages::PackagesError;
 use semver::VersionReq;
 use serde::Serialize;
 
@@ -54,12 +55,22 @@ pub(crate) fn engine_variant(
     })
 }
 
+pub(crate) fn declared_package_digest(manifest: &PackageManifest) -> Option<String> {
+    manifest
+        .source
+        .sha256
+        .as_ref()
+        .map(|sha| format!("sha256:{}", sha.to_ascii_lowercase()))
+}
+
 pub(crate) fn package_matches(installed: &InstalledPackage, manifest: &PackageManifest) -> bool {
     installed.kind == PackageKind::Engine
         && manifest.kind == PackageKind::Engine
         && installed.variant == manifest.variant
         && installed.provides == manifest.provides
         && installed.entrypoint == manifest.entrypoint
+        && declared_package_digest(manifest)
+            .is_none_or(|expected| installed.digest.eq_ignore_ascii_case(&expected))
 }
 
 pub(crate) fn driver_package_matches(
@@ -81,6 +92,8 @@ pub(crate) fn driver_package_matches(
                 .template
                 .as_ref()
                 .map(|template| template.target.clone())
+        && declared_package_digest(manifest)
+            .is_none_or(|expected| installed.digest.eq_ignore_ascii_case(&expected))
 }
 
 impl Service {
@@ -133,7 +146,7 @@ impl Service {
             self.store().packages_dir(),
         )
         .await
-        .map_err(|error| AppError::Internal(error.to_string()))?;
+        .map_err(map_packages_error)?;
         Ok(EngineInstallResponse {
             engine: engine_name.to_string(),
             engine_version: resolution.engine_version,
@@ -210,7 +223,7 @@ impl Service {
             self.store().packages_dir(),
         )
         .await
-        .map_err(|error| AppError::Internal(error.to_string()))?;
+        .map_err(map_packages_error)?;
         Ok(DriverInstallResponse {
             driver: name.to_string(),
             already_installed: result.already_installed,
@@ -353,4 +366,20 @@ fn parse_version_requirement(literal: &str) -> Result<VersionReq, AppError> {
     VersionReq::parse(literal).map_err(|error| {
         AppError::Conflict(format!("invalid version requirement `{literal}`: {error}"))
     })
+}
+
+fn map_packages_error(error: PackagesError) -> AppError {
+    let message = error.to_string();
+    match error {
+        PackagesError::Source { .. }
+        | PackagesError::Archive { .. }
+        | PackagesError::MissingEntrypoint { .. }
+        | PackagesError::UnsupportedKind { .. } => AppError::Invalid(message),
+        PackagesError::Download { .. } | PackagesError::ChecksumMismatch { .. } => {
+            AppError::Upstream(message)
+        }
+        PackagesError::Io { .. }
+        | PackagesError::InvalidInstalled { .. }
+        | PackagesError::NotInstalled { .. } => AppError::Internal(message),
+    }
 }

@@ -317,15 +317,15 @@ impl JobManager {
         if job.status.is_terminal() {
             return Ok(None);
         }
-        let before = job.clone();
-        let changed = update(&mut job) && *job != before;
-        let snapshot = job.clone();
-        drop(job);
-        if changed {
-            persist_job(&self.record_path(id), &snapshot)?;
-            let _ = shared.updates.send_replace(snapshot.clone());
+        let mut candidate = job.clone();
+        let changed = update(&mut candidate) && candidate != *job;
+        if !changed {
+            return Ok(Some(job.clone()));
         }
-        Ok(Some(snapshot))
+        persist_job(&self.record_path(id), &candidate)?;
+        *job = candidate.clone();
+        let _ = shared.updates.send_replace(candidate.clone());
+        Ok(Some(candidate))
     }
 
     fn cancel(&self, id: &str) -> Result<Job, AppError> {
@@ -338,7 +338,6 @@ impl JobManager {
         job.finished_at = Some(now_secs());
         persist_job(&self.record_path(id), &job)?;
         let snapshot = job.clone();
-        drop(job);
         let _ = shared.updates.send_replace(snapshot.clone());
         let _ = shared.cancel.send_replace(true);
         Ok(snapshot)
@@ -370,21 +369,16 @@ impl JobManager {
     pub(crate) fn cancel_active(&self) {
         let shared_jobs: Vec<Arc<SharedJob>> = lock(&self.jobs).values().cloned().collect();
         for shared in shared_jobs {
-            let snapshot = {
-                let mut job = lock(&shared.job);
-                if job.status.is_terminal() {
-                    None
-                } else {
-                    job.status = JobStatus::Cancelled;
-                    job.finished_at = Some(now_secs());
-                    let _ = persist_job(&self.record_path(&job.id), &job);
-                    Some(job.clone())
-                }
-            };
-            if let Some(snapshot) = snapshot {
-                let _ = shared.updates.send_replace(snapshot);
-                let _ = shared.cancel.send_replace(true);
+            let mut job = lock(&shared.job);
+            if job.status.is_terminal() {
+                continue;
             }
+            job.status = JobStatus::Cancelled;
+            job.finished_at = Some(now_secs());
+            let _ = persist_job(&self.record_path(&job.id), &job);
+            let snapshot = job.clone();
+            let _ = shared.updates.send_replace(snapshot);
+            let _ = shared.cancel.send_replace(true);
         }
     }
 
@@ -957,4 +951,172 @@ fn normalize_content_type(upstream: Option<&str>, filename: &str) -> String {
         _ => "application/octet-stream",
     };
     fallback.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn queued_job(id: &str) -> Job {
+        Job {
+            id: id.to_string(),
+            model: "image-model".to_string(),
+            task: Task::ImageGeneration,
+            status: JobStatus::Queued,
+            progress: 0.0,
+            created_at: now_secs(),
+            started_at: None,
+            finished_at: None,
+            error: None,
+            retention_secs: 3600,
+            files: Vec::new(),
+        }
+    }
+
+    fn open_manager(directory: &Path) -> JobManager {
+        std::fs::create_dir_all(directory).unwrap();
+        JobManager::open(directory.to_path_buf()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_job_rejects_updates_and_closes_subscription() {
+        let temp = tempdir().unwrap();
+        let manager = open_manager(&temp.path().join("jobs"));
+        let job = queued_job("job-cancel");
+        manager.create_job(job.clone()).unwrap();
+        let cancelled = manager.cancel("job-cancel").unwrap();
+        assert_eq!(cancelled.status, JobStatus::Cancelled);
+
+        let updated = manager
+            .update_active("job-cancel", |job| {
+                job.progress = 0.5;
+                true
+            })
+            .unwrap();
+        assert_eq!(updated, None);
+
+        let stored = manager.load_job("job-cancel").unwrap();
+        assert_eq!(stored.status, JobStatus::Cancelled);
+        assert_eq!(stored.progress, job.progress);
+        let record: Job = serde_json::from_str(
+            &std::fs::read_to_string(manager.record_path("job-cancel")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record.status, JobStatus::Cancelled);
+        assert_eq!(record.progress, job.progress);
+
+        let mut subscription = manager.subscribe("job-cancel").unwrap();
+        assert_eq!(
+            subscription.next().await.map(|job| job.status),
+            Some(JobStatus::Cancelled)
+        );
+        assert!(subscription.next().await.is_none());
+    }
+
+    #[test]
+    fn concurrent_updates_and_cancel_keep_cancelled_state() {
+        let temp = tempdir().unwrap();
+        let manager = Arc::new(open_manager(&temp.path().join("jobs")));
+        manager.create_job(queued_job("job-stress")).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(5));
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let manager = Arc::clone(&manager);
+            let cancelled = Arc::clone(&cancelled);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for iteration in 0..200 {
+                    let progress = ((worker * 200 + iteration) as f64) / 1000.0;
+                    if cancelled.load(Ordering::SeqCst) {
+                        let updated = manager
+                            .update_active("job-stress", |job| {
+                                job.progress = progress;
+                                true
+                            })
+                            .unwrap();
+                        assert!(
+                            updated.is_none(),
+                            "update_active returned a snapshot after cancellation"
+                        );
+                        continue;
+                    }
+                    let updated = manager
+                        .update_active("job-stress", |job| {
+                            job.progress = progress;
+                            true
+                        })
+                        .unwrap();
+                    if let Some(job) = updated {
+                        assert!(!job.status.is_terminal());
+                    }
+                    thread::yield_now();
+                }
+            }));
+        }
+        let cancel_manager = Arc::clone(&manager);
+        let cancel_flag = Arc::clone(&cancelled);
+        let cancel_barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            cancel_barrier.wait();
+            for _ in 0..20 {
+                let job = cancel_manager.cancel("job-stress").unwrap();
+                assert_eq!(job.status, JobStatus::Cancelled);
+                cancel_flag.store(true, Ordering::SeqCst);
+                thread::yield_now();
+            }
+        }));
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let shared = manager.shared("job-stress").unwrap();
+        assert_eq!(lock(&shared.job).status, JobStatus::Cancelled);
+        let disk = manager.load_job("job-stress").unwrap();
+        assert_eq!(disk.status, JobStatus::Cancelled);
+        assert_eq!(
+            read_record(&manager.dir.join("job-stress")).unwrap().status,
+            JobStatus::Cancelled
+        );
+        let watch = shared.updates.subscribe();
+        assert_eq!(watch.borrow().status, JobStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn subscription_closes_after_terminal_update() {
+        let temp = tempdir().unwrap();
+        let manager = open_manager(&temp.path().join("jobs"));
+        manager.create_job(queued_job("job-complete")).unwrap();
+        let mut subscription = manager.subscribe("job-complete").unwrap();
+        assert_eq!(
+            subscription.next().await.map(|job| job.status),
+            Some(JobStatus::Queued)
+        );
+        let updated = manager
+            .update_active("job-complete", |job| {
+                job.status = JobStatus::Completed;
+                job.progress = 1.0;
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, JobStatus::Completed);
+        let terminal = subscription.next().await.unwrap();
+        assert_eq!(terminal.status, JobStatus::Completed);
+        assert!(subscription.next().await.is_none());
+
+        let mut later = manager.subscribe("job-complete").unwrap();
+        assert_eq!(
+            later.next().await.map(|job| job.status),
+            Some(JobStatus::Completed)
+        );
+        assert!(later.next().await.is_none());
+    }
 }

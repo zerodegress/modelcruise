@@ -635,3 +635,138 @@ async fn pull_from_git_source_records_source_and_commit() {
         .join(sha256_hex(weights_bytes));
     assert_eq!(fs::read(blob).unwrap().as_slice(), weights_bytes);
 }
+
+fn package_toml_with_digest(
+    name: &str,
+    version: &str,
+    variant: &str,
+    engine: &str,
+    engine_version: &str,
+    artifact: &str,
+    sha256: &str,
+) -> String {
+    format!(
+        "{}sha256 = \"{sha256}\"\n",
+        package_toml(name, version, variant, engine, engine_version, artifact)
+    )
+}
+
+#[tokio::test]
+async fn pull_requires_matching_declared_engine_digest() {
+    let temp = tempdir().unwrap();
+    let base = temp.path();
+    let home = base.join("home");
+    let registry = base.join("registry");
+    write_registry_manifest(&registry, "fixtures");
+    write_engine(
+        &registry,
+        "llama.cpp",
+        &engine_toml("llama.cpp", "Local llama.cpp engine"),
+    );
+    let declared_sha = sha256_hex(b"declared-engine-artifact");
+    write_package(
+        &registry,
+        "engine",
+        "llama-cpp-cpu",
+        "0.1.0",
+        &package_toml_with_digest(
+            "llama-cpp-cpu",
+            "0.1.0",
+            "cpu",
+            "llama.cpp",
+            "b5140",
+            "artifacts/unused.tar.gz",
+            &declared_sha.to_ascii_uppercase(),
+        ),
+    );
+    let weights = base.join("digest.gguf");
+    write_file(&weights, b"digest-model-weights");
+    write_model(
+        &registry,
+        "digest-model",
+        &model_toml(
+            "digest-model",
+            "Digest model",
+            "llama.cpp",
+            None,
+            &file_source_block(&weights),
+        ),
+    );
+    let other_sha = sha256_hex(b"other-engine-artifact");
+    preseed_engine(
+        &home,
+        "llama-cpp-cpu",
+        "0.1.0",
+        "cpu",
+        &[("llama.cpp", "b5140")],
+        "bin/llama-server",
+        &other_sha,
+    );
+    let service = Service::open(ServiceOptions {
+        home: Some(home.clone()),
+        local_registry: Some(registry),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let plan = service
+        .pull_dry_run("digest-model", DefinitionMode::Catalog)
+        .await
+        .unwrap();
+    assert!(!plan.engine.installed);
+    let error = match service
+        .pull_stream("digest-model", DefinitionMode::Catalog)
+        .await
+    {
+        Ok(_) => panic!("expected digest mismatch conflict"),
+        Err(error) => error,
+    };
+    assert!(matches!(&error, AppError::Conflict(_)));
+    let message = error.to_string();
+    assert!(message.contains(
+        "installed engine package `llama-cpp-cpu` 0.1.0 digest does not match declared sha256"
+    ));
+    assert!(message.contains("mc engine install llama.cpp"));
+    assert!(!home.join("models").join("digest-model").exists());
+
+    fs::remove_dir_all(
+        home.join("packages")
+            .join("engine")
+            .join("llama-cpp-cpu")
+            .join("0.1.0"),
+    )
+    .unwrap();
+    preseed_engine(
+        &home,
+        "llama-cpp-cpu",
+        "0.1.0",
+        "cpu",
+        &[("llama.cpp", "b5140")],
+        "bin/llama-server",
+        &declared_sha,
+    );
+    let plan = service
+        .pull_dry_run("digest-model", DefinitionMode::Catalog)
+        .await
+        .unwrap();
+    assert!(plan.engine.installed);
+    let mut receiver = service
+        .pull_stream("digest-model", DefinitionMode::Catalog)
+        .await
+        .unwrap();
+    let lines = collect_lines(&mut receiver).await;
+    assert_eq!(lines.last().unwrap()["event"], "complete");
+    let lock: Value = serde_json::from_slice(
+        &fs::read(
+            home.join("models")
+                .join("digest-model")
+                .join("model.lock.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        lock["engine"]["package"]["digest"],
+        format!("sha256:{declared_sha}")
+    );
+}

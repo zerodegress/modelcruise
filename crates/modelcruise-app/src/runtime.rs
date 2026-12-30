@@ -7,7 +7,7 @@ use modelcruise_core::package::{PackageKind, Wrap};
 use modelcruise_runtime::{
     DriverLoadRequest, InferenceResponse, InferenceTask, LoadRequest, RuntimeError, TemplateSource,
 };
-use modelcruise_store::BlobStore;
+use modelcruise_store::{BlobStore, StoreError};
 use semver::VersionReq;
 use serde::Serialize;
 
@@ -435,11 +435,23 @@ impl Service {
             })?;
         let blobs = BlobStore::open(self.store().blobs_dir())
             .map_err(|error| AppError::Internal(error.to_string()))?;
-        if !blobs.contains(digest) {
-            return Err(AppError::Conflict(format!(
-                "model `{name}` file `{}` is missing from the blob store; run `mc pull {name}`",
-                primary.path
-            )));
+        match blobs.verify(digest) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(AppError::Conflict(format!(
+                    "model `{name}` file `{}` is missing from the blob store; run `mc pull {name}`",
+                    primary.path
+                )));
+            }
+            Err(StoreError::DigestMismatch {
+                expected, actual, ..
+            }) => {
+                return Err(AppError::Conflict(format!(
+                    "model `{name}` file `{}` failed blob verification: expected sha256 {expected}, got {actual}; run `mc pull {name}`",
+                    primary.path
+                )));
+            }
+            Err(error) => return Err(AppError::Internal(error.to_string())),
         }
         let model_primary = blobs.path_for(digest);
         let driver_request = if let (Some(_), Some(locked_driver)) = (engine_driver, lock_driver) {

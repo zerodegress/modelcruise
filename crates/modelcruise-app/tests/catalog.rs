@@ -357,6 +357,34 @@ async fn engine_install_with_local_tar_gz_and_errors() {
         ),
     );
 
+    write_engine(
+        &registry,
+        "checksum.engine",
+        &semver_engine_toml("checksum.engine", "Checksum engine"),
+    );
+    build_tar_gz(
+        &registry.join("artifacts").join("checksum.tar.gz"),
+        &[("bin/llama-server", engine_script, 0o755)],
+    );
+    let wrong_sha = "0".repeat(64);
+    write_package(
+        &registry,
+        "engine",
+        "checksum-pkg",
+        "0.1.0",
+        &format!(
+            "{}sha256 = \"{wrong_sha}\"\n",
+            package_toml(
+                "checksum-pkg",
+                "0.1.0",
+                "cpu",
+                "checksum.engine",
+                "0.1.0",
+                "artifacts/checksum.tar.gz",
+            )
+        ),
+    );
+
     write_engine(&registry, "wrapped", &wrapped_engine_toml());
     build_tar_gz(
         &registry.join("artifacts").join("wrapped.tar.gz"),
@@ -506,7 +534,11 @@ async fn engine_install_with_local_tar_gz_and_errors() {
     assert_eq!(wrapped_detail.installed[0].name, "wrapped-pkg");
     assert!(matches!(
         service.install_engine("bad.engine", None, None).await,
-        Err(AppError::Internal(_))
+        Err(AppError::Invalid(_))
+    ));
+    assert!(matches!(
+        service.install_engine("checksum.engine", None, None).await,
+        Err(AppError::Upstream(_))
     ));
     assert!(matches!(
         service.engine_detail("missing").await,

@@ -808,3 +808,172 @@ async fn load_model_preflight_errors() {
     assert!(message.contains("config template `escape.j2` is not readable"));
     assert!(message.contains("escapes"));
 }
+
+fn driver_package_toml_with_digest(
+    name: &str,
+    version: &str,
+    engine: &str,
+    engine_version: &str,
+    sha256: &str,
+) -> String {
+    format!(
+        "{}sha256 = \"{sha256}\"\n",
+        driver_package_toml(name, version, engine, engine_version)
+    )
+}
+
+#[tokio::test]
+async fn pull_requires_matching_declared_driver_digest() {
+    let temp = tempdir().unwrap();
+    let base = temp.path();
+    let home = base.join("home");
+    let registry = base.join("registry");
+    write_registry_manifest(&registry, "fixtures");
+    write_engine(&registry, "wrapped", &wrapped_engine_toml());
+    write_package(
+        &registry,
+        "engine",
+        "wrapped-pkg",
+        "0.1.0",
+        &package_toml(
+            "wrapped-pkg",
+            "0.1.0",
+            "cpu",
+            "wrapped",
+            "b100",
+            "artifacts/unused.tar.gz",
+        ),
+    );
+    let declared_driver_sha = sha256_hex(b"declared-driver-artifact");
+    write_package(
+        &registry,
+        "driver",
+        "http-driver",
+        "0.2.0",
+        &driver_package_toml_with_digest(
+            "http-driver",
+            "0.2.0",
+            "wrapped",
+            ">=b0",
+            &declared_driver_sha,
+        ),
+    );
+    let weights = base.join("wrapped-digest.gguf");
+    write_file(&weights, b"wrapped-digest-weights");
+    write_model(
+        &registry,
+        "wrapped-digest-model",
+        &model_toml(
+            "wrapped-digest-model",
+            "Wrapped digest model",
+            "wrapped",
+            Some(">=b0"),
+            &file_source_block(&weights),
+        ),
+    );
+    let engine_sha = sha256_hex(b"wrapped-engine-package");
+    preseed_engine(
+        &home,
+        "wrapped-pkg",
+        "0.1.0",
+        "cpu",
+        &[("wrapped", "b100")],
+        "bin/llama-server",
+        &engine_sha,
+    );
+    let other_driver_sha = sha256_hex(b"other-driver-package");
+    preseed_driver(
+        &home,
+        &PreseedDriver {
+            name: "http-driver",
+            version: "0.2.0",
+            protocol: Some("openai-http"),
+            wraps: &[("wrapped", ">=b0")],
+            entrypoint: "bin/driver",
+            digest_hex: &other_driver_sha,
+            template_target: None,
+            template_content: None,
+        },
+    );
+    let service = Service::open(ServiceOptions {
+        home: Some(home.clone()),
+        local_registry: Some(registry),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let plan = service
+        .pull_dry_run("wrapped-digest-model", DefinitionMode::Catalog)
+        .await
+        .unwrap();
+    let driver = plan.engine.driver.as_ref().expect("plan driver");
+    assert!(!driver.installed);
+    let error = match service
+        .pull_stream("wrapped-digest-model", DefinitionMode::Catalog)
+        .await
+    {
+        Ok(_) => panic!("expected driver digest mismatch conflict"),
+        Err(error) => error,
+    };
+    assert!(matches!(&error, AppError::Conflict(_)));
+    let message = error.to_string();
+    assert!(message.contains(
+        "installed driver package `http-driver` 0.2.0 digest does not match declared sha256"
+    ));
+    assert!(message.contains("mc driver install http-driver"));
+    assert!(!home.join("models").join("wrapped-digest-model").exists());
+
+    fs::remove_dir_all(
+        home.join("packages")
+            .join("driver")
+            .join("http-driver")
+            .join("0.2.0"),
+    )
+    .unwrap();
+    preseed_driver(
+        &home,
+        &PreseedDriver {
+            name: "http-driver",
+            version: "0.2.0",
+            protocol: Some("openai-http"),
+            wraps: &[("wrapped", ">=b0")],
+            entrypoint: "bin/driver",
+            digest_hex: &declared_driver_sha,
+            template_target: None,
+            template_content: None,
+        },
+    );
+    let plan = service
+        .pull_dry_run("wrapped-digest-model", DefinitionMode::Catalog)
+        .await
+        .unwrap();
+    assert!(
+        plan.engine
+            .driver
+            .as_ref()
+            .is_some_and(|driver| driver.installed)
+    );
+    let mut receiver = service
+        .pull_stream("wrapped-digest-model", DefinitionMode::Catalog)
+        .await
+        .unwrap();
+    let lines = collect_lines(&mut receiver).await;
+    assert_eq!(lines.last().unwrap()["event"], "complete");
+    let lock: Value = serde_json::from_slice(
+        &fs::read(
+            home.join("models")
+                .join("wrapped-digest-model")
+                .join("model.lock.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        lock["engine"]["driver"],
+        json!({
+            "name": "http-driver",
+            "version": "0.2.0",
+            "digest": format!("sha256:{declared_driver_sha}"),
+        })
+    );
+}

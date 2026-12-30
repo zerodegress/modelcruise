@@ -15,7 +15,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::catalog::Catalog;
-use crate::engines::{driver_package_matches, engine_variant, package_matches, resolver_packages};
+use crate::engines::{
+    declared_package_digest, driver_package_matches, engine_variant, package_matches,
+    resolver_packages,
+};
 use crate::runtime::validate_model_tasks;
 use crate::{AppError, Service, format_issues, is_valid_identifier};
 
@@ -265,32 +268,52 @@ impl Service {
         let resolution = resolve(&engine.definition, &request, &packages)
             .map_err(|error| AppError::Conflict(error.to_string()))?;
         let variant = engine_variant(engine_name, &resolution)?;
-        let installed = modelcruise_sources::packages::find_installed_kind(
+        let raw_installed = modelcruise_sources::packages::find_installed_kind(
             self.store().packages_dir(),
             PackageKind::Engine,
             &resolution.engine_package.name,
             &resolution.engine_package.version,
         )
         .map_err(|error| AppError::Internal(error.to_string()))?;
+        let digest_mismatch = raw_installed.as_ref().is_some_and(|package| {
+            declared_package_digest(&resolution.engine_package)
+                .is_some_and(|expected| !package.digest.eq_ignore_ascii_case(&expected))
+        });
         let installed =
-            installed.filter(|package| package_matches(package, &resolution.engine_package));
+            raw_installed.filter(|package| package_matches(package, &resolution.engine_package));
         if require_installed && installed.is_none() {
+            if digest_mismatch {
+                return Err(AppError::Conflict(format!(
+                    "installed engine package `{}` {} digest does not match declared sha256; run `mc engine install {engine_name}`",
+                    resolution.engine_package.name, resolution.engine_package.version
+                )));
+            }
             return Err(AppError::Conflict(format!(
                 "engine `{engine_name}` is not installed; run `mc engine install {engine_name}`"
             )));
         }
         let driver_installed = match &resolution.driver_package {
             Some(manifest) => {
-                let installed = modelcruise_sources::packages::find_installed_kind(
+                let raw_installed = modelcruise_sources::packages::find_installed_kind(
                     self.store().packages_dir(),
                     PackageKind::Driver,
                     &manifest.name,
                     &manifest.version,
                 )
                 .map_err(|error| AppError::Internal(error.to_string()))?;
+                let digest_mismatch = raw_installed.as_ref().is_some_and(|package| {
+                    declared_package_digest(manifest)
+                        .is_some_and(|expected| !package.digest.eq_ignore_ascii_case(&expected))
+                });
                 let installed =
-                    installed.filter(|package| driver_package_matches(package, manifest));
+                    raw_installed.filter(|package| driver_package_matches(package, manifest));
                 if require_installed && installed.is_none() {
+                    if digest_mismatch {
+                        return Err(AppError::Conflict(format!(
+                            "installed driver package `{}` {} digest does not match declared sha256; run `mc driver install {}`",
+                            manifest.name, manifest.version, manifest.name
+                        )));
+                    }
                     return Err(AppError::Conflict(format!(
                         "driver `{}` is not installed; run `mc driver install {}`",
                         manifest.name, manifest.name
