@@ -1,11 +1,13 @@
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use futures_util::{StreamExt, stream};
@@ -88,7 +90,103 @@ pub fn router(service: Arc<Service>) -> Router {
             get(show_model).delete(delete_model),
         )
         .fallback(not_found)
+        .layer(middleware::from_fn(host_origin_guard))
         .with_state(state)
+}
+
+async fn host_origin_guard(request: Request, next: middleware::Next) -> Response {
+    let headers = request.headers();
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let host = match (hosts.next(), hosts.next()) {
+        (Some(value), None) => value,
+        _ => return forbidden_response("forbidden host"),
+    };
+    if !host.to_str().ok().map(is_allowed_host).unwrap_or(false) {
+        return forbidden_response("forbidden host");
+    }
+    if let Some(origin) = headers.get(header::ORIGIN)
+        && !origin.to_str().ok().map(is_allowed_origin).unwrap_or(false)
+    {
+        return forbidden_response("forbidden origin");
+    }
+    let cross_site = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().eq_ignore_ascii_case("cross-site"))
+        .unwrap_or(false);
+    if cross_site {
+        return forbidden_response("forbidden origin");
+    }
+    next.run(request).await
+}
+
+fn forbidden_response(error: &'static str) -> Response {
+    let body = serde_json::json!({ "error": error });
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{\"error\":\"forbidden\"}".to_vec());
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+fn is_allowed_host(raw: &str) -> bool {
+    let host = raw.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((address, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        let Ok(address) = address.parse::<Ipv6Addr>() else {
+            return false;
+        };
+        if !address.is_loopback() {
+            return false;
+        }
+        return suffix.is_empty() || suffix.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    let name = match host.split_once(':') {
+        Some((name, port)) => {
+            if !is_valid_port(port) {
+                return false;
+            }
+            name
+        }
+        None => host,
+    };
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    name.parse::<Ipv4Addr>()
+        .map(|address| address.is_loopback())
+        .unwrap_or(false)
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+fn is_allowed_origin(raw: &str) -> bool {
+    if raw.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = raw.strip_prefix("http://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest
+            .chars()
+            .any(|character| matches!(character, '/' | '?' | '#' | '@'))
+    {
+        return false;
+    }
+    is_allowed_host(rest)
 }
 
 async fn healthz() -> axum::Json<serde_json::Value> {
@@ -158,7 +256,14 @@ impl IntoResponse for ApiError {
             AppError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        let body = serde_json::json!({ "error": self.0.to_string() });
+        let message = match &self.0 {
+            AppError::Internal(detail) => {
+                tracing::error!(error = %detail, "internal API error");
+                "internal server error".to_string()
+            }
+            other => other.to_string(),
+        };
+        let body = serde_json::json!({ "error": message });
         let bytes = serde_json::to_vec(&body)
             .unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
         let mut response = Response::new(Body::from(bytes));
@@ -667,6 +772,47 @@ fn safe_artifact_filename(filename: &str) -> String {
     }
 }
 
+const ALLOWED_ARTIFACT_MEDIA_TYPES: [&str; 13] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "video/x-matroska",
+    "video/x-msvideo",
+    "audio/mpeg",
+    "audio/wav",
+    "audio/ogg",
+];
+
+fn is_allowed_artifact_content_type(raw: &str) -> bool {
+    let media_type = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    ALLOWED_ARTIFACT_MEDIA_TYPES.contains(&media_type.as_str())
+}
+
+fn safe_artifact_content_type(raw: &str) -> HeaderValue {
+    let media_type = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ALLOWED_ARTIFACT_MEDIA_TYPES.contains(&media_type.as_str()) {
+        HeaderValue::from_str(&media_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+    } else {
+        HeaderValue::from_static("application/octet-stream")
+    }
+}
+
 async fn job_file(
     State(state): State<AppState>,
     path: Result<Path<(String, String)>, PathRejection>,
@@ -680,10 +826,14 @@ async fn job_file(
         .parse::<u32>()
         .map_err(|_| ApiError(AppError::NotFound("file not found".to_string())))?;
     let download = state.service.job_file(&id, index)?;
-    let content_type = HeaderValue::from_str(&download.file.content_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let content_type = safe_artifact_content_type(&download.file.content_type);
+    let disposition_type = if is_allowed_artifact_content_type(&download.file.content_type) {
+        "inline"
+    } else {
+        "attachment"
+    };
     let disposition = format!(
-        "inline; filename=\"{}\"",
+        "{disposition_type}; filename=\"{}\"",
         safe_artifact_filename(&download.file.filename)
     );
     let mut response = Response::new(Body::from(download.bytes));
@@ -696,6 +846,14 @@ async fn job_file(
             .headers_mut()
             .insert(header::CONTENT_DISPOSITION, value);
     }
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
     Ok(response)
 }
 

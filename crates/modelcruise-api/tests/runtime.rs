@@ -712,7 +712,10 @@ impl TestApp {
         content_type: Option<&str>,
         body: Body,
     ) -> axum::response::Response {
-        let mut builder = Request::builder().method(method).uri(uri);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:11434");
         if let Some(value) = content_type {
             builder = builder.header(header::CONTENT_TYPE, value);
         }
@@ -731,7 +734,10 @@ impl TestApp {
         content_type: Option<&str>,
         body: Body,
     ) -> ResponseData {
-        let mut builder = Request::builder().method(method).uri(uri);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:11434");
         if let Some(value) = content_type {
             builder = builder.header(header::CONTENT_TYPE, value);
         }
@@ -782,6 +788,7 @@ impl TestApp {
         let mut builder = Request::builder()
             .method(Method::POST)
             .uri(uri)
+            .header(header::HOST, "127.0.0.1:11434")
             .header(header::CONTENT_TYPE, "application/json");
         for (name, value) in headers {
             builder = builder.header(*name, *value);

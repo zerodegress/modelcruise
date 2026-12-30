@@ -221,18 +221,7 @@ fn open_app(temp: TempDir, registry: Option<PathBuf>) -> TestApp {
 }
 
 impl TestApp {
-    async fn send(
-        &self,
-        method: Method,
-        uri: &str,
-        content_type: Option<&str>,
-        body: Body,
-    ) -> ResponseData {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(value) = content_type {
-            builder = builder.header(header::CONTENT_TYPE, value);
-        }
-        let request = builder.body(body).expect("build request");
+    async fn send_request(&self, request: Request<Body>) -> ResponseData {
         let response = self
             .router
             .clone()
@@ -249,6 +238,39 @@ impl TestApp {
             headers,
             body: bytes.to_vec(),
         }
+    }
+
+    async fn send_with_headers(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Body,
+    ) -> ResponseData {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(body).expect("build request");
+        self.send_request(request).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        uri: &str,
+        content_type: Option<&str>,
+        body: Body,
+    ) -> ResponseData {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:11434");
+        if let Some(value) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, value);
+        }
+        let request = builder.body(body).expect("build request");
+        self.send_request(request).await
     }
 
     async fn get(&self, uri: &str) -> ResponseData {
@@ -577,9 +599,11 @@ async fn engine_routes_install_list_detail_and_errors() {
     assert_eq!(wrapped["already_installed"], Value::Bool(false));
     assert_eq!(wrapped["package"]["name"], "wrapped-pkg");
     assert_eq!(wrapped["package"]["kind"], "engine");
-    app.post("/api/v1/engines/bad.engine/install", Body::empty())
-        .await
-        .assert_error(StatusCode::INTERNAL_SERVER_ERROR);
+    let response = app
+        .post("/api/v1/engines/bad.engine/install", Body::empty())
+        .await;
+    let message = response.assert_error(StatusCode::BAD_REQUEST);
+    assert!(message.contains("archive"), "unexpected error: {message}");
 }
 
 #[tokio::test]
@@ -1256,4 +1280,284 @@ async fn create_then_pull_stored_model_and_list_show_delete() {
     let response = app.get("/v1/models").await;
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.json(), json!({"object": "list", "data": []}));
+}
+
+const GUARD_HOST: &str = "127.0.0.1:11434";
+
+#[tokio::test]
+async fn host_guard_rejects_untrusted_hosts_everywhere() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_app(temp, None);
+
+    let response = app
+        .send_with_headers(Method::GET, "/healthz", &[], Body::empty())
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::FORBIDDEN),
+        "forbidden host"
+    );
+
+    for uri in ["/healthz", "/api/v1/status", "/v1/models", "/unknown"] {
+        let response = app
+            .send_with_headers(Method::GET, uri, &[("host", "evil.example")], Body::empty())
+            .await;
+        assert_eq!(
+            response.assert_error(StatusCode::FORBIDDEN),
+            "forbidden host"
+        );
+    }
+
+    for host in [
+        "",
+        "192.168.1.10",
+        "localhost.",
+        "user@localhost",
+        "127.0.0.1:abc",
+        "[::1]junk",
+    ] {
+        let response = app
+            .send_with_headers(
+                Method::GET,
+                "/api/v1/status",
+                &[("host", host)],
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(
+            response.assert_error(StatusCode::FORBIDDEN),
+            "forbidden host"
+        );
+    }
+
+    for host in [
+        "127.0.0.1:11434",
+        "[::1]:11434",
+        "localhost",
+        "LOCALHOST:80",
+    ] {
+        let response = app
+            .send_with_headers(
+                Method::GET,
+                "/api/v1/status",
+                &[("host", host)],
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::OK);
+    }
+
+    let response = app
+        .send_with_headers(
+            Method::GET,
+            "/v1/models",
+            &[("host", "localhost")],
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let response = app
+        .send_with_headers(
+            Method::POST,
+            "/v1/chat/completions",
+            &[
+                ("host", "evil.example"),
+                ("content-type", "application/json"),
+            ],
+            Body::from("not json"),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::FORBIDDEN),
+        "forbidden host"
+    );
+}
+
+#[tokio::test]
+async fn origin_and_sec_fetch_site_guard() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_app(temp, None);
+
+    for origin in [
+        "http://evil.example",
+        "null",
+        "https://127.0.0.1:11434",
+        "http://127.0.0.1:11434/path",
+        "http://user@127.0.0.1:11434",
+        "http://127.0.0.1:11434?query",
+        "http://127.0.0.1:11434#fragment",
+    ] {
+        let response = app
+            .send_with_headers(
+                Method::GET,
+                "/v1/models",
+                &[("host", GUARD_HOST), ("origin", origin)],
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(
+            response.assert_error(StatusCode::FORBIDDEN),
+            "forbidden origin"
+        );
+    }
+
+    for origin in [
+        "http://127.0.0.1:11434",
+        "http://[::1]:11434",
+        "http://localhost",
+    ] {
+        let response = app
+            .send_with_headers(
+                Method::GET,
+                "/healthz",
+                &[("host", GUARD_HOST), ("origin", origin)],
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::OK);
+    }
+
+    let response = app
+        .send_with_headers(
+            Method::GET,
+            "/api/v1/status",
+            &[("host", GUARD_HOST), ("sec-fetch-site", "cross-site")],
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::FORBIDDEN),
+        "forbidden origin"
+    );
+
+    let response = app
+        .send_with_headers(
+            Method::GET,
+            "/healthz",
+            &[("host", GUARD_HOST), ("sec-fetch-site", "Cross-Site")],
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(
+        response.assert_error(StatusCode::FORBIDDEN),
+        "forbidden origin"
+    );
+
+    let response = app
+        .send_with_headers(
+            Method::GET,
+            "/api/v1/status",
+            &[("host", GUARD_HOST), ("sec-fetch-site", "same-origin")],
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let response = app.get("/api/v1/status").await;
+    assert_eq!(response.status, StatusCode::OK);
+}
+
+fn write_artifact_job(home: &Path, id: &str, filename: &str, content_type: &str) {
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix clock")
+        .as_secs();
+    let content = b"artifact-bytes".to_vec();
+    let job = json!({
+        "id": id,
+        "model": "image-model",
+        "task": "image_generation",
+        "status": "completed",
+        "progress": 1.0,
+        "created_at": created_at,
+        "retention_secs": 3600,
+        "files": [{
+            "index": 0,
+            "filename": filename,
+            "content_type": content_type,
+            "size": content.len(),
+            "sha256": "0".repeat(64),
+            "url": format!("/v1/jobs/{id}/files/0"),
+        }],
+    });
+    let directory = home.join("jobs").join(id);
+    write_file(
+        &directory.join("job.json"),
+        &serde_json::to_vec(&job).expect("serialize job"),
+    );
+    write_file(&directory.join("files/0"), &content);
+}
+
+fn assert_artifact_headers(response: &ResponseData, content_type: &str, disposition: &str) {
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.content_type(), Some(content_type));
+    assert_eq!(
+        response
+            .headers
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok()),
+        Some(disposition)
+    );
+    assert_eq!(
+        response
+            .headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        response
+            .headers
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("default-src 'none'; sandbox")
+    );
+}
+
+#[tokio::test]
+async fn job_artifacts_are_served_with_safe_headers() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_app(temp, None);
+
+    write_artifact_job(&app.home, "artifact-html", "x.html", "text/html");
+    let response = app.get("/v1/jobs/artifact-html/files/0").await;
+    assert_artifact_headers(
+        &response,
+        "application/octet-stream",
+        "attachment; filename=\"x.html\"",
+    );
+    assert_eq!(response.body, b"artifact-bytes".to_vec());
+
+    write_artifact_job(&app.home, "artifact-svg", "x.svg", "image/svg+xml");
+    let response = app.get("/v1/jobs/artifact-svg/files/0").await;
+    assert_artifact_headers(
+        &response,
+        "application/octet-stream",
+        "attachment; filename=\"x.svg\"",
+    );
+
+    write_artifact_job(&app.home, "artifact-png", "x.png", "image/png");
+    let response = app.get("/v1/jobs/artifact-png/files/0").await;
+    assert_artifact_headers(&response, "image/png", "inline; filename=\"x.png\"");
+
+    write_artifact_job(
+        &app.home,
+        "artifact-jpeg",
+        "photo.jpeg",
+        "IMAGE/JPEG; charset=binary",
+    );
+    let response = app.get("/v1/jobs/artifact-jpeg/files/0").await;
+    assert_artifact_headers(&response, "image/jpeg", "inline; filename=\"photo.jpeg\"");
+}
+
+#[tokio::test]
+async fn internal_errors_return_generic_json_body() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_app(temp, None);
+    write_file(&app.home.join("jobs/corrupt-job/job.json"), b"not json");
+    let response = app.get("/v1/jobs/corrupt-job").await;
+    let message = response.assert_error(StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(message, "internal server error");
+    assert!(!message.contains('/'));
+    assert!(!message.contains(app.home.to_string_lossy().as_ref()));
 }

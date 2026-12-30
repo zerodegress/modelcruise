@@ -19,6 +19,7 @@ serde.workspace = true
 futures-util.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
