@@ -33,6 +33,7 @@ const ENGINE_ALREADY_INSTALLED_LINE: &str =
 const DEMO_MODEL_TEXT: &str = "example demo model payload\n";
 const DEMO_MODEL_SHA256: &str = "cf50b9958b835299834181ccba4ec9a992a4b23b9fa14171ab0597c99e811327";
 const MOCK_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const OSC52_ESC: &str = "\u{1b}]52;c;c2VjcmV0\u{7}";
 
 const MODEL: &str = r#"schema = 1
 name = "qwen-demo-q4"
@@ -205,6 +206,22 @@ fn stdout_text(output: &Output) -> &str {
 
 fn stderr_text(output: &Output) -> &str {
     std::str::from_utf8(&output.stderr).expect("utf-8 stderr")
+}
+
+fn assert_no_terminal_control_bytes(output: &Output) {
+    for (name, bytes) in [
+        ("stdout", output.stdout.as_slice()),
+        ("stderr", output.stderr.as_slice()),
+    ] {
+        let clean = bytes
+            .iter()
+            .all(|byte| !byte.is_ascii_control() || *byte == b'\n' || *byte == b'\t');
+        assert!(
+            clean,
+            "{name} contains terminal control bytes: {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
 }
 
 fn assert_client_error(output: &Output) {
@@ -649,6 +666,62 @@ fn source_lint_prints_warnings_without_failing() {
     assert!(lines[1].starts_with(prefix.as_str()));
     assert!(lines[1].len() > prefix.len());
     assert_eq!(lines[2], "lint passed (1 warnings)");
+}
+
+#[test]
+fn source_lint_sanitizes_control_sequences_in_diagnostics() {
+    let dir = valid_registry();
+    let injected_engine = ENGINE.replace(
+        "prefer = [\"cuda\", \"rocm\", \"metal\", \"cpu\"]",
+        "prefer = [\"cuda\\u001b]52;c;c2VjcmV0\\u0007\", \"cuda\\u001b]52;c;c2VjcmV0\\u0007\"]",
+    );
+    assert_ne!(injected_engine, ENGINE);
+    write_file(dir.path(), ENGINE_PATH, &injected_engine);
+    let injected_dir = format!("evil{OSC52_ESC}");
+    write_file(
+        dir.path(),
+        &format!("engines/{injected_dir}/engine.toml"),
+        ENGINE,
+    );
+    let root = dir.path().to_str().expect("utf-8 path");
+
+    let output = run_mc(&["source", "lint", root]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    assert_no_terminal_control_bytes(&output);
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains('?'), "stdout: {stdout}");
+    assert!(
+        stdout.contains("duplicate variant `cuda?]52;c;c2VjcmV0?`"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "error: engines/evil?]52;c;c2VjcmV0?/engine.toml: directory name \"evil?]52;c;c2VjcmV0?\" does not match engine name \"llama.cpp\""
+        ),
+        "stdout: {stdout}"
+    );
+
+    let output = run_mc(&["source", "lint", root, "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    assert!(!output.stdout.contains(&0x1b_u8));
+    assert!(!output.stdout.contains(&0x07_u8));
+    let raw = stdout_text(&output);
+    assert!(raw.contains("\\u001b"), "raw: {raw}");
+    assert!(raw.contains("\\u0007"), "raw: {raw}");
+    let report: Value = serde_json::from_str(raw).expect("parse lint report json");
+    let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&format!("cuda{OSC52_ESC}")))
+    }));
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic["path"]
+            .as_str()
+            .is_some_and(|path| path.contains(&format!("evil{OSC52_ESC}")))
+    }));
 }
 
 #[test]
@@ -2486,4 +2559,270 @@ async fn prune_command_formats_removed_and_json() {
     let output = run_mock(&mock_server, &["prune", "--older-than", "60"]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout_text(&output), "nothing to prune\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_output_sanitizes_terminal_control_sequences() {
+    let mock_server = MockServer::start().await;
+    let sources = serde_json::json!({
+        "sources": [{
+            "id": "evil-source",
+            "git": format!("https://example.com/repo{OSC52_ESC}"),
+            "ref": "main\u{1b}[31m",
+            "root": "root\u{7}",
+            "commit": "abc\u{1b}]52;c;x\u{7}",
+            "cached": true,
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sources"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sources))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["source", "list"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_no_terminal_control_bytes(&output);
+    let stdout = stdout_text(&output);
+    assert!(
+        stdout.contains(
+            "source evil-source: https://example.com/repo?]52;c;c2VjcmV0? ref=main?[31m root=root? cached=yes commit=abc?]52;c;x?"
+        ),
+        "stdout: {stdout}"
+    );
+
+    let job = serde_json::json!({
+        "id": "job-evil",
+        "model": format!("model{OSC52_ESC}"),
+        "task": "image_generation",
+        "status": "failed",
+        "progress": 0.5,
+        "created_at": 100,
+        "started_at": 101,
+        "finished_at": 102,
+        "retention_secs": 86400,
+        "error": format!("upstream{OSC52_ESC}failed\u{1b}[2J"),
+        "files": [{
+            "index": 0,
+            "filename": format!("image{OSC52_ESC}.png"),
+            "content_type": "image/png\u{1b}[0m",
+            "size": 21,
+            "sha256": MOCK_SHA256,
+            "url": format!("/v1/jobs/job-evil/files/0{OSC52_ESC}"),
+        }],
+    });
+    Mock::given(method("GET"))
+        .and(path("/v1/jobs/job-evil"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(job))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["jobs", "show", "job-evil"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_no_terminal_control_bytes(&output);
+    let stdout = stdout_text(&output);
+    assert!(
+        stdout.contains("model: model?]52;c;c2VjcmV0?\n"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("error: upstream?]52;c;c2VjcmV0?failed?[2J\n"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "file 0: image?]52;c;c2VjcmV0?.png (image/png?[0m, 21 bytes, sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef) /v1/jobs/job-evil/files/0?]52;c;c2VjcmV0?\n"
+        ),
+        "stdout: {stdout}"
+    );
+
+    let server_error = format!("job failed: {OSC52_ESC}");
+    Mock::given(method("GET"))
+        .and(path("/v1/jobs/missing-evil"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": server_error,
+        })))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["jobs", "show", "missing-evil"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_no_terminal_control_bytes(&output);
+    assert_eq!(
+        stderr_text(&output),
+        "error: job failed: ?]52;c;c2VjcmV0?\n"
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_json(serde_json::json!({
+            "model": "demo-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": false,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": format!("hi{OSC52_ESC}there\nnext\tline"),
+            }}],
+        })))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["run", "demo-model", "--prompt", "hello"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_no_terminal_control_bytes(&output);
+    assert_eq!(
+        stdout_text(&output),
+        "hi?]52;c;c2VjcmV0?there\nnext\tline\n"
+    );
+
+    let first_delta = format!("str{OSC52_ESC}");
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_json(serde_json::json!({
+            "model": "demo-model",
+            "messages": [{"role": "user", "content": "stream line"}],
+            "stream": true,
+        })))
+        .respond_with(sse_template(&[
+            Some(first_delta.as_str()),
+            Some(" there\t\nnext"),
+        ]))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock_with_stdin(
+        &mock_server,
+        &["run", "demo-model"],
+        "stream line\n",
+        Duration::from_secs(10),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_no_terminal_control_bytes(&output);
+    assert_eq!(stdout_text(&output), "str?]52;c;c2VjcmV0? there\t\nnext\n");
+}
+
+#[test]
+fn pull_stream_sanitizes_control_sequences_in_human_output() {
+    let evil_path = format!("file{OSC52_ESC}.bin");
+    let lines = [
+        serde_json::json!({"event": "file_start", "path": evil_path, "size": 10, "sha256": null}).to_string(),
+        serde_json::json!({"event": "progress", "path": evil_path, "downloaded": 5, "total": 10}).to_string(),
+        serde_json::json!({"event": "file_done", "path": evil_path, "sha256": format!("sha{OSC52_ESC}"), "size": 10, "reused": false}).to_string(),
+        serde_json::json!({"event": "complete", "model": format!("model{OSC52_ESC}"), "engine": "llama.cpp", "engine_version": "b5140", "variant": "cuda", "package": "llama.cpp-cuda", "package_version": "2026.12.0"}).to_string(),
+    ];
+    let body = format!("{}\n", lines.join("\n"));
+    let (url, handle) = mock_ndjson_server(body);
+    let mut command = mc_command(&["pull", "evil-model"]);
+    command.env("MC_SERVER", &url);
+    command.env_remove("MC_HOME");
+    command.env_remove("MC_REGISTRY");
+    let output = command.output().expect("run mc");
+    handle.join().expect("mock server thread");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_no_terminal_control_bytes(&output);
+    let stdout = stdout_text(&output);
+    assert!(
+        stdout.contains("fetching file?]52;c;c2VjcmV0?.bin (10 bytes)\n"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("progress file?]52;c;c2VjcmV0?.bin: 50% (5/10)\n"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("stored file?]52;c;c2VjcmV0?.bin (10 bytes, sha256:sha?]52;c;c2VjcmV0?)\n"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("pulled model?]52;c;c2VjcmV0? (llama.cpp b5140"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn pull_stream_error_message_is_sanitized() {
+    let lines = [
+        serde_json::json!({"event": "error", "message": format!("upstream{OSC52_ESC}failed")})
+            .to_string(),
+    ];
+    let body = format!("{}\n", lines.join("\n"));
+    let (url, handle) = mock_ndjson_server(body);
+    let mut command = mc_command(&["pull", "evil-model"]);
+    command.env("MC_SERVER", &url);
+    command.env_remove("MC_HOME");
+    command.env_remove("MC_REGISTRY");
+    let output = command.output().expect("run mc");
+    handle.join().expect("mock server thread");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_no_terminal_control_bytes(&output);
+    assert_eq!(
+        stderr_text(&output),
+        "error: upstream?]52;c;c2VjcmV0?failed\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_output_escapes_control_sequences_without_sanitizing() {
+    let mock_server = MockServer::start().await;
+    let sources = serde_json::json!({
+        "sources": [{
+            "id": "evil-source",
+            "git": format!("https://example.com/repo{OSC52_ESC}"),
+            "ref": "main\u{1b}]52;c;x\u{7}",
+            "root": "\u{1b}[2Jroot",
+            "commit": "abc\u{1b}[31m\u{7}",
+            "cached": true,
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sources"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sources.clone()))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["source", "list", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert!(!output.stdout.contains(&0x1b_u8));
+    assert!(!output.stdout.contains(&0x07_u8));
+    let raw = stdout_text(&output);
+    assert!(raw.contains("\\u001b"), "raw: {raw}");
+    let parsed: Value = serde_json::from_str(raw).expect("parse sources json");
+    assert_eq!(parsed, sources);
+
+    let job = serde_json::json!({
+        "id": "job-evil",
+        "model": format!("model{OSC52_ESC}"),
+        "task": "image_generation",
+        "status": "failed",
+        "progress": 0.5,
+        "created_at": 100,
+        "retention_secs": 86400,
+        "error": format!("upstream{OSC52_ESC}\u{1b}[2J"),
+        "files": [{
+            "index": 0,
+            "filename": format!("image{OSC52_ESC}.png"),
+            "content_type": "image/png\u{7}",
+            "size": 21,
+            "sha256": MOCK_SHA256,
+            "url": format!("/v1/jobs/job-evil/files/0{OSC52_ESC}"),
+        }],
+    });
+    Mock::given(method("GET"))
+        .and(path("/v1/jobs/job-evil"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(job.clone()))
+        .mount(&mock_server)
+        .await;
+    let output = run_mock(&mock_server, &["jobs", "show", "job-evil", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert!(!output.stdout.contains(&0x1b_u8));
+    assert!(!output.stdout.contains(&0x07_u8));
+    let raw = stdout_text(&output);
+    assert!(raw.contains("\\u001b"), "raw: {raw}");
+    let parsed: Value = serde_json::from_str(raw).expect("parse job json");
+    assert_eq!(parsed, job);
 }

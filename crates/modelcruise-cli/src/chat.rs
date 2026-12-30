@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::client::ApiClient;
 use crate::fail;
+use crate::terminal_safe_multiline;
 
 pub(crate) async fn run(name: &str, prompt: Option<&str>) -> ExitCode {
     match run_inner(name, prompt).await {
@@ -37,7 +38,7 @@ async fn prompt_once(
         .and_then(Value::as_str);
     let mut stdout = std::io::stdout();
     if let Some(content) = content {
-        write_stdout(&mut stdout, content.as_bytes())?;
+        write_stdout(&mut stdout, terminal_safe_multiline(content).as_bytes())?;
     }
     write_stdout(&mut stdout, b"\n")?;
     flush_stdout(&mut stdout)
@@ -133,7 +134,7 @@ fn handle_sse_line(line: &str) -> Result<bool, String> {
         .and_then(Value::as_str)
     {
         let mut stdout = std::io::stdout();
-        write_stdout(&mut stdout, content.as_bytes())?;
+        write_stdout(&mut stdout, terminal_safe_multiline(content).as_bytes())?;
         flush_stdout(&mut stdout)?;
     }
     Ok(false)

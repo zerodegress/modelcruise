@@ -11,8 +11,28 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 pub(crate) fn fail(message: impl std::fmt::Display) -> ExitCode {
-    eprintln!("error: {message}");
+    eprintln!("error: {}", terminal_safe(&message.to_string()));
     ExitCode::FAILURE
+}
+
+pub(crate) fn terminal_safe(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
+}
+
+pub(crate) fn terminal_safe_multiline(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| {
+            if ch == '\n' || ch == '\t' || !ch.is_control() {
+                ch
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 #[derive(Parser)]
@@ -402,5 +422,35 @@ async fn jobs_command(args: JobsArgs) -> ExitCode {
         JobsCommand::Show(args) => commands::jobs_show(&args.id, args.json).await,
         JobsCommand::Follow(args) => commands::jobs_follow(&args.id, args.json).await,
         JobsCommand::Cancel(args) => commands::jobs_cancel(&args.id, args.json).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{terminal_safe, terminal_safe_multiline};
+
+    #[test]
+    fn terminal_safe_replaces_control_characters_preserving_unicode() {
+        assert_eq!(
+            terminal_safe("plain caf\u{e9} \u{4e2d}\u{6587}"),
+            "plain caf\u{e9} \u{4e2d}\u{6587}"
+        );
+        assert_eq!(
+            terminal_safe("a\u{1b}]52;c;x\u{7}b\tc\nd"),
+            "a?]52;c;x?b?c?d"
+        );
+        assert_eq!(terminal_safe("del\u{7f}c1\u{9b}"), "del?c1?");
+    }
+
+    #[test]
+    fn terminal_safe_multiline_keeps_newlines_and_tabs() {
+        assert_eq!(
+            terminal_safe_multiline("line1\n\tline2\u{1b}[31m\u{7}\u{9b}\r"),
+            "line1\n\tline2?[31m???"
+        );
+        assert_eq!(
+            terminal_safe_multiline("caf\u{e9}\u{4e2d}"),
+            "caf\u{e9}\u{4e2d}"
+        );
     }
 }

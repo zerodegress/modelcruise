@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::client::ApiClient;
 use crate::fail;
+use crate::terminal_safe;
 
 const UNKNOWN_PROGRESS_THRESHOLD: u64 = 1_048_576;
 
@@ -47,7 +48,7 @@ async fn source_add_inner(
     if json_output {
         print_json(&response)?;
     } else {
-        println!("added source {id}");
+        println!("{}", terminal_safe(&format!("added source {id}")));
     }
     Ok(())
 }
@@ -86,12 +87,13 @@ async fn source_list_inner(json_output: bool) -> Result<(), String> {
         } else {
             "no"
         };
-        println!(
+        let line = format!(
             "source {id}: {git} ref={} root={} cached={cached} commit={}",
             dash(git_ref),
             dash(root),
             dash(commit)
         );
+        println!("{}", terminal_safe(&line));
     }
     Ok(())
 }
@@ -149,7 +151,10 @@ fn source_from_response(response: &Value) -> Result<&Value, String> {
 fn print_updated_source(source: &Value) -> Result<(), String> {
     let id = required_str(source, "id")?;
     let commit = nullable_str(source, "commit").unwrap_or("unknown");
-    println!("updated source {id} (commit {commit})");
+    println!(
+        "{}",
+        terminal_safe(&format!("updated source {id} (commit {commit})"))
+    );
     Ok(())
 }
 
@@ -164,7 +169,7 @@ async fn source_remove_inner(id: &str, json_output: bool) -> Result<(), String> 
     if json_output {
         print_json(&response)?;
     } else {
-        println!("removed source {id}");
+        println!("{}", terminal_safe(&format!("removed source {id}")));
     }
     Ok(())
 }
@@ -204,15 +209,21 @@ async fn engine_install_inner(
     let package_name = required_str(package, "name")?;
     let package_version = required_str(package, "version")?;
     if already_installed {
-        println!("engine package {package_name} {package_version} is already installed");
+        println!(
+            "{}",
+            terminal_safe(&format!(
+                "engine package {package_name} {package_version} is already installed"
+            ))
+        );
         return Ok(());
     }
     let package_variant = nullable_str(package, "variant").unwrap_or("-");
     let engine = required_str(&response, "engine")?;
     let engine_version = required_str(&response, "engine_version")?;
-    println!(
+    let line = format!(
         "installed engine package {package_name} {package_version} (variant {package_variant}, engine {engine} {engine_version})"
     );
+    println!("{}", terminal_safe(&line));
     Ok(())
 }
 
@@ -236,7 +247,10 @@ async fn engine_list_inner(json_output: bool) -> Result<(), String> {
         return Ok(());
     }
     for package in engines {
-        println!("{}", format_engine_package("package", package)?);
+        println!(
+            "{}",
+            terminal_safe(&format_engine_package("package", package)?)
+        );
     }
     Ok(())
 }
@@ -327,12 +341,20 @@ async fn engine_show_inner(name: &str, json_output: bool) -> Result<(), String> 
     let protocol = required_str(engine, "protocol")?;
     let version_scheme = required_str(engine, "version_scheme")?;
     let tasks = format_tasks(engine)?;
-    println!("engine {engine_name}");
-    println!("protocol={protocol} version_scheme={version_scheme} tasks={tasks}");
+    println!("{}", terminal_safe(&format!("engine {engine_name}")));
+    println!(
+        "{}",
+        terminal_safe(&format!(
+            "protocol={protocol} version_scheme={version_scheme} tasks={tasks}"
+        ))
+    );
     if let Some(driver) = engine.get("driver").filter(|value| !value.is_null()) {
         let driver_name = required_str(driver, "name")?;
         let driver_version = nullable_str(driver, "version").unwrap_or("-");
-        println!("driver={driver_name} version={driver_version}");
+        println!(
+            "{}",
+            terminal_safe(&format!("driver={driver_name} version={driver_version}"))
+        );
     }
     let installed = response
         .get("installed")
@@ -342,7 +364,10 @@ async fn engine_show_inner(name: &str, json_output: bool) -> Result<(), String> 
         println!("no engine packages installed");
     } else {
         for package in installed {
-            println!("{}", format_engine_package("package", package)?);
+            println!(
+                "{}",
+                terminal_safe(&format_engine_package("package", package)?)
+            );
         }
     }
     Ok(())
@@ -384,11 +409,21 @@ async fn driver_install_inner(
     let package_name = required_str(package, "name")?;
     let package_version = required_str(package, "version")?;
     if already_installed {
-        println!("driver package {package_name} {package_version} is already installed");
+        println!(
+            "{}",
+            terminal_safe(&format!(
+                "driver package {package_name} {package_version} is already installed"
+            ))
+        );
         return Ok(());
     }
     let protocol = nullable_str(package, "protocol").unwrap_or("-");
-    println!("installed driver package {package_name} {package_version} (protocol {protocol})");
+    println!(
+        "{}",
+        terminal_safe(&format!(
+            "installed driver package {package_name} {package_version} (protocol {protocol})"
+        ))
+    );
     Ok(())
 }
 
@@ -412,7 +447,10 @@ async fn driver_list_inner(json_output: bool) -> Result<(), String> {
         return Ok(());
     }
     for package in drivers {
-        println!("{}", format_driver_package("driver", package)?);
+        println!(
+            "{}",
+            terminal_safe(&format_driver_package("driver", package)?)
+        );
     }
     Ok(())
 }
@@ -429,7 +467,7 @@ async fn driver_show_inner(name: &str, json_output: bool) -> Result<(), String> 
         return print_json(&response);
     }
     let driver_name = required_str(&response, "driver")?;
-    println!("driver {driver_name}");
+    println!("{}", terminal_safe(&format!("driver {driver_name}")));
     let installed = response
         .get("installed")
         .and_then(Value::as_array)
@@ -438,7 +476,10 @@ async fn driver_show_inner(name: &str, json_output: bool) -> Result<(), String> 
         println!("no driver packages installed");
     } else {
         for package in installed {
-            println!("{}", format_driver_package("driver", package)?);
+            println!(
+                "{}",
+                terminal_safe(&format_driver_package("driver", package)?)
+            );
         }
     }
     Ok(())
@@ -474,7 +515,7 @@ async fn package_list_inner(json_output: bool) -> Result<(), String> {
                 ));
             }
         };
-        println!("{line}");
+        println!("{}", terminal_safe(&line));
     }
     Ok(())
 }
@@ -500,7 +541,10 @@ async fn package_remove_inner(
     if json_output {
         print_json(&response)?;
     } else {
-        println!("removed package {kind} {name} {version}");
+        println!(
+            "{}",
+            terminal_safe(&format!("removed package {kind} {name} {version}"))
+        );
     }
     Ok(())
 }
@@ -555,8 +599,8 @@ async fn stream_pull_stored(
 fn print_pull_plan(plan: &Value) -> Result<(), String> {
     let model = required_str(plan, "model")?;
     let revision = nullable_str(plan, "revision").unwrap_or("-");
-    println!("model: {model}");
-    println!("revision: {revision}");
+    println!("{}", terminal_safe(&format!("model: {model}")));
+    println!("{}", terminal_safe(&format!("revision: {revision}")));
     let engine = plan
         .get("engine")
         .ok_or_else(|| "invalid server response: missing `engine`".to_string())?;
@@ -569,10 +613,11 @@ fn print_pull_plan(plan: &Value) -> Result<(), String> {
         .get("installed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    println!(
+    let line = format!(
         "engine: {engine_name} {engine_version} variant={variant} package={package} {package_version} installed={}",
         if installed { "yes" } else { "no" }
     );
+    println!("{}", terminal_safe(&line));
     if let Some(driver) = engine.get("driver").filter(|value| !value.is_null()) {
         let driver_name = required_str(driver, "name")?;
         let driver_version = required_str(driver, "version")?;
@@ -580,10 +625,11 @@ fn print_pull_plan(plan: &Value) -> Result<(), String> {
             .get("installed")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        println!(
+        let line = format!(
             "driver: {driver_name} {driver_version} installed={}",
             if driver_installed { "yes" } else { "no" }
         );
+        println!("{}", terminal_safe(&line));
     }
     let files = plan
         .get("files")
@@ -596,7 +642,8 @@ fn print_pull_plan(plan: &Value) -> Result<(), String> {
             None => "-".to_string(),
         };
         let sha256 = nullable_str(file, "sha256").unwrap_or("-");
-        println!("file: {path} size={size} sha256={sha256}");
+        let line = format!("file: {path} size={size} sha256={sha256}");
+        println!("{}", terminal_safe(&line));
     }
     Ok(())
 }
@@ -641,9 +688,10 @@ async fn list_models_inner(json_output: bool) -> Result<(), String> {
         let variant = nullable_str(model, "variant").unwrap_or("-");
         let package = required_str(model, "package")?;
         let package_version = required_str(model, "package_version")?;
-        println!(
+        let line = format!(
             "model {name} ({engine} {engine_version}, variant {variant}, package {package} {package_version})"
         );
+        println!("{}", terminal_safe(&line));
     }
     Ok(())
 }
@@ -664,8 +712,8 @@ async fn show_model_inner(name: &str, json_output: bool) -> Result<(), String> {
         .get("installed")
         .and_then(Value::as_bool)
         .ok_or_else(|| "invalid server response: missing boolean field `installed`".to_string())?;
-    println!("name: {model_name}");
-    println!("installed: {installed}");
+    println!("{}", terminal_safe(&format!("name: {model_name}")));
+    println!("{}", terminal_safe(&format!("installed: {installed}")));
     let definition = response
         .get("definition")
         .ok_or_else(|| "invalid server response: missing `definition`".to_string())?;
@@ -689,10 +737,16 @@ async fn show_model_inner(name: &str, json_output: bool) -> Result<(), String> {
             .ok_or_else(|| "invalid server response: missing `lock.engine.package`".to_string())?;
         let package_name = required_str(package, "name")?;
         let package_version = required_str(package, "version")?;
-        println!("engine: {engine_name} {engine_version}");
-        println!("variant: {variant}");
-        println!("package: {package_name} {package_version}");
-        println!("source: {source_uri}");
+        println!(
+            "{}",
+            terminal_safe(&format!("engine: {engine_name} {engine_version}"))
+        );
+        println!("{}", terminal_safe(&format!("variant: {variant}")));
+        println!(
+            "{}",
+            terminal_safe(&format!("package: {package_name} {package_version}"))
+        );
+        println!("{}", terminal_safe(&format!("source: {source_uri}")));
         let model_sources = lock
             .get("model_sources")
             .and_then(Value::as_array)
@@ -707,14 +761,14 @@ async fn show_model_inner(name: &str, json_output: bool) -> Result<(), String> {
                 })?;
             files += entries.len();
         }
-        println!("files: {files}");
+        println!("{}", terminal_safe(&format!("files: {files}")));
     } else {
         let engine = definition
             .get("engine")
             .ok_or_else(|| "invalid server response: missing `definition.engine`".to_string())?;
         let engine_name = required_str(engine, "name")?;
-        println!("engine: {engine_name}");
-        println!("source: {source_uri}");
+        println!("{}", terminal_safe(&format!("engine: {engine_name}")));
+        println!("{}", terminal_safe(&format!("source: {source_uri}")));
     }
     Ok(())
 }
@@ -730,7 +784,7 @@ async fn remove_model_inner(name: &str, json_output: bool) -> Result<(), String>
     if json_output {
         print_json(&response)?;
     } else {
-        println!("removed model {name}");
+        println!("{}", terminal_safe(&format!("removed model {name}")));
     }
     Ok(())
 }
@@ -754,11 +808,13 @@ async fn load_model_inner(name: &str, json_output: bool) -> Result<(), String> {
             let driver_version = required_str(driver, "version")?;
             let driver_pid = required_u64(driver, "pid")?;
             let driver_port = required_u64(driver, "port")?;
-            println!(
+            let line = format!(
                 "loaded model {model} (pid {pid}, port {port}) driver {driver_name} {driver_version} (pid {driver_pid}, port {driver_port})"
             );
+            println!("{}", terminal_safe(&line));
         } else {
-            println!("loaded model {model} (pid {pid}, port {port})");
+            let line = format!("loaded model {model} (pid {pid}, port {port})");
+            println!("{}", terminal_safe(&line));
         }
     }
     Ok(())
@@ -775,7 +831,7 @@ async fn unload_model_inner(name: &str, json_output: bool) -> Result<(), String>
     if json_output {
         print_json(&response)?;
     } else {
-        println!("unloaded model {name}");
+        println!("{}", terminal_safe(&format!("unloaded model {name}")));
     }
     Ok(())
 }
@@ -813,13 +869,15 @@ async fn ps_inner(json_output: bool) -> Result<(), String> {
             let driver_version = required_str(driver, "version")?;
             let driver_pid = required_u64(driver, "pid")?;
             let driver_port = required_u64(driver, "port")?;
-            println!(
+            let line = format!(
                 "model {name} pid={pid} port={port} engine={engine} {engine_version} variant={variant} package={package} {package_version} driver={driver_name} {driver_version} driver_pid={driver_pid} driver_port={driver_port}"
             );
+            println!("{}", terminal_safe(&line));
         } else {
-            println!(
+            let line = format!(
                 "model {name} pid={pid} port={port} engine={engine} {engine_version} variant={variant} package={package} {package_version}"
             );
+            println!("{}", terminal_safe(&line));
         }
     }
     Ok(())
@@ -889,9 +947,9 @@ async fn jobs_cancel_inner(id: &str, json_output: bool) -> Result<(), String> {
     let job_id = required_str(&response, "id")?;
     let status = required_str(&response, "status")?;
     if status == "cancelled" {
-        println!("cancelled job {job_id}");
+        println!("{}", terminal_safe(&format!("cancelled job {job_id}")));
     } else {
-        println!("job {job_id} is {status}");
+        println!("{}", terminal_safe(&format!("job {job_id} is {status}")));
     }
     Ok(())
 }
@@ -923,7 +981,7 @@ async fn prune_inner(older_than: Option<u64>, json_output: bool) -> Result<(), S
         let id = item
             .as_str()
             .ok_or_else(|| "invalid server response: `removed` must contain strings".to_string())?;
-        println!("removed job {id}");
+        println!("{}", terminal_safe(&format!("removed job {id}")));
     }
     Ok(())
 }
@@ -934,7 +992,8 @@ fn print_job_summary(job: &Value) -> Result<(), String> {
     let model = required_str(job, "model")?;
     let task = required_str(job, "task")?;
     let percent = required_progress_percent(job)?;
-    println!("job {id} {status} progress={percent}% model={model} task={task}");
+    let line = format!("job {id} {status} progress={percent}% model={model} task={task}");
+    println!("{}", terminal_safe(&line));
     Ok(())
 }
 
@@ -945,20 +1004,35 @@ fn print_job_detail(job: &Value) -> Result<(), String> {
     let status = required_str(job, "status")?;
     let percent = required_progress_percent(job)?;
     let created_at = required_u64(job, "created_at")?;
-    println!("id: {id}");
-    println!("model: {model}");
-    println!("task: {task}");
-    println!("status: {status}");
-    println!("progress: {percent}%");
-    println!("created_at: {created_at}");
-    println!("started_at: {}", dash_number(job.get("started_at")));
-    println!("finished_at: {}", dash_number(job.get("finished_at")));
-    println!("error: {}", dash(nullable_str(job, "error")));
+    println!("{}", terminal_safe(&format!("id: {id}")));
+    println!("{}", terminal_safe(&format!("model: {model}")));
+    println!("{}", terminal_safe(&format!("task: {task}")));
+    println!("{}", terminal_safe(&format!("status: {status}")));
+    println!("{}", terminal_safe(&format!("progress: {percent}%")));
+    println!("{}", terminal_safe(&format!("created_at: {created_at}")));
+    println!(
+        "{}",
+        terminal_safe(&format!(
+            "started_at: {}",
+            dash_number(job.get("started_at"))
+        ))
+    );
+    println!(
+        "{}",
+        terminal_safe(&format!(
+            "finished_at: {}",
+            dash_number(job.get("finished_at"))
+        ))
+    );
+    println!(
+        "{}",
+        terminal_safe(&format!("error: {}", dash(nullable_str(job, "error"))))
+    );
     let files = job
         .get("files")
         .and_then(Value::as_array)
         .ok_or_else(|| "invalid server response: missing `files`".to_string())?;
-    println!("files: {}", files.len());
+    println!("{}", terminal_safe(&format!("files: {}", files.len())));
     for file in files {
         let index = required_u64(file, "index")?;
         let filename = required_str(file, "filename")?;
@@ -966,7 +1040,10 @@ fn print_job_detail(job: &Value) -> Result<(), String> {
         let size = required_u64(file, "size")?;
         let sha256 = required_str(file, "sha256")?;
         let url = required_str(file, "url")?;
-        println!("file {index}: {filename} ({content_type}, {size} bytes, sha256:{sha256}) {url}");
+        let line = format!(
+            "file {index}: {filename} ({content_type}, {size} bytes, sha256:{sha256}) {url}"
+        );
+        println!("{}", terminal_safe(&line));
     }
     Ok(())
 }
@@ -1038,9 +1115,11 @@ fn handle_job_event_line(bytes: &[u8], json_output: bool) -> Result<(), String> 
     let status = required_str(&job, "status")?;
     let percent = required_progress_percent(&job)?;
     if let Some(error) = nullable_str(&job, "error") {
-        println!("job {id}: {status} progress={percent}% error: {error}");
+        let line = format!("job {id}: {status} progress={percent}% error: {error}");
+        println!("{}", terminal_safe(&line));
     } else {
-        println!("job {id}: {status} progress={percent}%");
+        let line = format!("job {id}: {status} progress={percent}%");
+        println!("{}", terminal_safe(&line));
     }
     Ok(())
 }
@@ -1111,10 +1190,11 @@ fn handle_event_line(
 
 fn print_file_start(event: &Value) -> Result<(), String> {
     let path = required_str(event, "path")?;
-    match event.get("size").and_then(Value::as_u64) {
-        Some(size) => println!("fetching {path} ({size} bytes)"),
-        None => println!("fetching {path}"),
-    }
+    let line = match event.get("size").and_then(Value::as_u64) {
+        Some(size) => format!("fetching {path} ({size} bytes)"),
+        None => format!("fetching {path}"),
+    };
+    println!("{}", terminal_safe(&line));
     Ok(())
 }
 
@@ -1135,7 +1215,12 @@ fn print_progress(
                 .checked_div(total)
                 .unwrap_or(0);
             if percent_marks.get(path).copied() != Some(percent) {
-                println!("progress {path}: {percent}% ({downloaded}/{total})");
+                println!(
+                    "{}",
+                    terminal_safe(&format!(
+                        "progress {path}: {percent}% ({downloaded}/{total})"
+                    ))
+                );
                 percent_marks.insert(path.to_string(), percent);
             }
         }
@@ -1145,7 +1230,10 @@ fn print_progress(
                 Some(mark) => downloaded >= mark.saturating_add(UNKNOWN_PROGRESS_THRESHOLD),
             };
             if should_print {
-                println!("progress {path}: {downloaded} bytes");
+                println!(
+                    "{}",
+                    terminal_safe(&format!("progress {path}: {downloaded} bytes"))
+                );
                 byte_marks.insert(path.to_string(), downloaded);
             }
         }
@@ -1165,9 +1253,15 @@ fn print_file_done(event: &Value) -> Result<(), String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if reused {
-        println!("reused {path} ({size} bytes, sha256:{sha256})");
+        println!(
+            "{}",
+            terminal_safe(&format!("reused {path} ({size} bytes, sha256:{sha256})"))
+        );
     } else {
-        println!("stored {path} ({size} bytes, sha256:{sha256})");
+        println!(
+            "{}",
+            terminal_safe(&format!("stored {path} ({size} bytes, sha256:{sha256})"))
+        );
     }
     Ok(())
 }
@@ -1182,13 +1276,15 @@ fn print_complete(event: &Value) -> Result<(), String> {
     if let Some(driver) = event.get("driver").filter(|value| !value.is_null()) {
         let driver_name = required_str(driver, "name")?;
         let driver_version = required_str(driver, "version")?;
-        println!(
+        let line = format!(
             "pulled {model} ({engine} {engine_version}, variant {variant}, package {package} {package_version}, driver {driver_name} {driver_version})"
         );
+        println!("{}", terminal_safe(&line));
     } else {
-        println!(
+        let line = format!(
             "pulled {model} ({engine} {engine_version}, variant {variant}, package {package} {package_version})"
         );
+        println!("{}", terminal_safe(&line));
     }
     Ok(())
 }

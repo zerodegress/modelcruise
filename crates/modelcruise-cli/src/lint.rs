@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use modelcruise_sources::registry;
 
 use crate::fail;
+use crate::terminal_safe;
 
 pub(crate) fn run(path: &Path, json_output: bool) -> ExitCode {
     let report = registry::lint_registry(path);
@@ -33,7 +34,13 @@ pub(crate) fn run(path: &Path, json_output: bool) -> ExitCode {
             registry::Severity::Error => "error",
             registry::Severity::Warning => "warning",
         };
-        println!("{label}: {}: {}", diagnostic.path, diagnostic.message);
+        println!(
+            "{}",
+            terminal_safe(&format!(
+                "{label}: {}: {}",
+                diagnostic.path, diagnostic.message
+            ))
+        );
     }
     let warnings = report.warning_count();
     if report.passed() {
