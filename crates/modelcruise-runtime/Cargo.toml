@@ -11,8 +11,8 @@ readme.workspace = true
 workspace = true
 
 [dependencies]
-modelcruise-core = { path = "../modelcruise-core", version = "0.2.0" }
-modelcruise-engines = { path = "../modelcruise-engines", version = "0.2.0" }
+modelcruise-core = { path = "../modelcruise-core", version = "0.3.0" }
+modelcruise-engines = { path = "../modelcruise-engines", version = "0.3.0" }
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true
